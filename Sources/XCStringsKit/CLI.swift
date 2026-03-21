@@ -52,6 +52,10 @@ public struct XCStringsCLI {
             try runDelete(parser: parser, catalogURL: catalogURL, format: format)
         case "missing":
             try runMissing(parser: parser, catalogURL: catalogURL, format: format)
+        case "usages":
+            try runUsages(parser: parser, catalogURL: catalogURL, format: format)
+        case "unused":
+            try runUnused(parser: parser, catalogURL: catalogURL, format: format)
         default:
             throw CLIError.invalidArgument("Unknown command '\(command)'.\n\n\(Self.renderHelp(format: .plain, command: nil))")
         }
@@ -452,6 +456,115 @@ public struct XCStringsCLI {
         )
     }
 
+    private func runUsages(parser: ArgumentParser, catalogURL: URL, format: OutputFormat) throws {
+        var parser = parser
+        let key = try parser.consumeRequiredPositional("key")
+        let sourceRoot = try parser.consumeOptionalValue(for: "--source-root")
+        let buildRoot = try parser.consumeOptionalValue(for: "--build-root")
+        try parser.ensureExhausted()
+
+        let catalog = try XCStringsCatalog.load(from: catalogURL)
+        guard catalog.strings[key] != nil else {
+            throw XCStringsError.keyNotFound(key)
+        }
+
+        let scanner = CatalogUsageScanner(
+            sourceRoot: Self.defaultSourceRoot(for: catalogURL, override: sourceRoot),
+            buildRoot: Self.optionalURL(from: buildRoot)
+        )
+        let report = scanner.report(for: key)
+
+        if format == .plain {
+            print("key\t\(report.key)")
+            print("symbol\t\(report.symbol)")
+            print("status\t\(report.isUnusedCandidate ? "unused-candidate" : "used")")
+            return
+        }
+
+        emit(
+            [
+                "status": "ok",
+                "tool": "xcstrings",
+                "command": "usages",
+                "file": catalogURL.path,
+                "key": report.key,
+                "symbol": report.symbol,
+                "generated_symbol_definitions": report.generatedSymbolDefinitions,
+                "symbol_usages": report.symbolUsages,
+                "raw_key_usages": report.rawKeyUsages,
+                "unused_candidate": report.isUnusedCandidate,
+                "next_steps": [
+                    "./xcstrings unused",
+                    "./xcstrings get \(Self.shellQuote(key))"
+                ]
+            ],
+            format: format
+        )
+    }
+
+    private func runUnused(parser: ArgumentParser, catalogURL: URL, format: OutputFormat) throws {
+        var parser = parser
+        let prefix = try parser.consumeOptionalValue(for: "--prefix")
+        let sourceRoot = try parser.consumeOptionalValue(for: "--source-root")
+        let buildRoot = try parser.consumeOptionalValue(for: "--build-root")
+        try parser.ensureExhausted()
+
+        let catalog = try XCStringsCatalog.load(from: catalogURL)
+        let keys = catalog.sortedKeys(prefix: prefix)
+        let scanner = CatalogUsageScanner(
+            sourceRoot: Self.defaultSourceRoot(for: catalogURL, override: sourceRoot),
+            buildRoot: Self.optionalURL(from: buildRoot)
+        )
+        let unusedKeys = scanner.unusedKeys(keys)
+
+        if format == .plain {
+            for key in unusedKeys {
+                print(key)
+            }
+            return
+        }
+
+        let items = unusedKeys.compactMap { key -> [String: Any]? in
+            guard let entry = catalog.strings[key] else { return nil }
+            return [
+                "key": key,
+                "comment": (entry.comment as Any?) ?? NSNull(),
+                "should_translate": entry.shouldTranslate,
+                "extraction_state": (entry.extractionState as Any?) ?? NSNull()
+            ]
+        }
+
+        let nextSteps: [String]
+        if let firstUnusedKey = unusedKeys.first {
+            nextSteps = [
+                "./xcstrings usages \(Self.shellQuote(firstUnusedKey))",
+                "./xcstrings delete \(Self.shellQuote(firstUnusedKey))"
+            ]
+        } else {
+            nextSteps = [
+                "./xcstrings list",
+                "./xcstrings missing ko"
+            ]
+        }
+
+        emit(
+            [
+                "status": "ok",
+                "tool": "xcstrings",
+                "command": "unused",
+                "file": catalogURL.path,
+                "source_language": catalog.sourceLanguage,
+                "filters": [
+                    "prefix": (prefix as Any?) ?? NSNull()
+                ],
+                "count": items.count,
+                "items": items,
+                "next_steps": nextSteps
+            ],
+            format: format
+        )
+    }
+
     private func emit(_ payload: [String: Any], format: OutputFormat) {
         switch format {
         case .plain:
@@ -564,6 +677,25 @@ public struct XCStringsCLI {
         }
 
         return format
+    }
+
+    private static func optionalURL(from path: String?) -> URL? {
+        guard let path, !path.isEmpty else {
+            return nil
+        }
+
+        return URL(fileURLWithPath: path)
+    }
+
+    private static func defaultSourceRoot(for catalogURL: URL, override: String?) -> URL {
+        if let override, !override.isEmpty {
+            return URL(fileURLWithPath: override)
+        }
+
+        return catalogURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
     }
 
     private static func isHelpRequest(arguments: [String]) -> Bool {
@@ -746,6 +878,24 @@ public struct XCStringsCLI {
                     "./xcstrings --file /absolute/path/to/Localizable.xcstrings missing ko",
                     "./xcstrings --file /absolute/path/to/Localizable.xcstrings missing ko --include-non-translatable"
                 ]
+            ],
+            [
+                "name": "usages",
+                "usage": "xcstrings --file PATH [--format FORMAT] usages KEY [--source-root PATH] [--build-root PATH]",
+                "purpose": "Inspect whether a key is referenced by generated symbols or raw key strings in source files.",
+                "examples": [
+                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings usages CONNECT_SERVER_FILL_MOCK_SERVER",
+                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings usages SETTINGS_SERVER_URL --source-root /repo --build-root /DerivedData/App"
+                ]
+            ],
+            [
+                "name": "unused",
+                "usage": "xcstrings --file PATH [--format FORMAT] unused [--prefix PREFIX] [--source-root PATH] [--build-root PATH]",
+                "purpose": "List keys with no generated symbol usage and no raw key usage in source files.",
+                "examples": [
+                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings unused",
+                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings unused --prefix CONNECT_"
+                ]
             ]
         ]
     }
@@ -764,12 +914,15 @@ public struct XCStringsCLI {
               xcstrings --file PATH [--format FORMAT] add KEY --translation LOCALE=VALUE [--translation LOCALE=VALUE ...] [--comment TEXT] [--extraction-state STATE] [--state STATE]
               xcstrings --file PATH [--format FORMAT] delete KEY
               xcstrings --file PATH [--format FORMAT] missing LOCALE [--prefix PREFIX] [--include-non-translatable]
+              xcstrings --file PATH [--format FORMAT] usages KEY [--source-root PATH] [--build-root PATH]
+              xcstrings --file PATH [--format FORMAT] unused [--prefix PREFIX] [--source-root PATH] [--build-root PATH]
 
             Examples:
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings missing ko
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings get Camera_Front
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings --format json list --locale ko --state translated
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings list --extraction-state stale
+              ./xcstrings --file /absolute/path/to/Localizable.xcstrings usages CONNECT_SERVER_FILL_MOCK_SERVER
             """
         }
 
@@ -874,7 +1027,9 @@ public struct XCStringsCLI {
         "set",
         "add",
         "delete",
-        "missing"
+        "missing",
+        "usages",
+        "unused"
     ]
 }
 
@@ -891,6 +1046,13 @@ private struct ArgumentParser {
         var index = 0
         while index < arguments.count {
             let argument = arguments[index]
+
+            if argument == "--" {
+                if index + 1 < arguments.count {
+                    positionals.append(contentsOf: arguments[(index + 1)...])
+                }
+                break
+            }
 
             if argument.hasPrefix("--") {
                 if index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") {

@@ -20,6 +20,8 @@ swift run xcstrings --file /absolute/path/to/Localizable.xcstrings add Common_He
   --comment "Greeting"
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings missing fr
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings missing ko --include-non-translatable
+swift run xcstrings --file /absolute/path/to/Localizable.xcstrings usages CONNECT_SERVER_FILL_MOCK_SERVER
+swift run xcstrings --file /absolute/path/to/Localizable.xcstrings unused
 ```
 
 다른 프로젝트 루트에서 패키지 경로를 지정해 실행:
@@ -45,6 +47,8 @@ swift run xcstrings get --help
 - `add`: 새 키 추가. `--translation locale=value`를 반복 전달
 - `delete`: 키 삭제
 - `missing`: 특정 locale이 비어 있거나 없는 키 출력. 기본적으로 `shouldTranslate: false` 항목은 제외
+- `usages`: 키가 generated symbol 또는 raw key 문자열로 실제 코드에서 참조되는지 확인
+- `unused`: generated symbol usage와 raw key usage가 모두 없는 키 목록 출력
 
 주의:
 

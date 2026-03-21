@@ -190,4 +190,35 @@ final class XCStringsCatalogTests: XCTestCase {
         XCTAssertTrue(rendered.contains("message: \"bad input\""))
         XCTAssertTrue(rendered.contains("next_steps:"))
     }
+
+    func testCLISetAcceptsValueAfterDoubleDashSeparator() throws {
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        let catalogURL = tempDirectory.appendingPathComponent("Localizable.xcstrings")
+        var catalog = XCStringsCatalog(sourceLanguage: "en")
+        try catalog.addEntry(
+            key: "PLACEHOLDER",
+            values: [
+                "en": "--"
+            ]
+        )
+        try catalog.save(to: catalogURL)
+
+        let cli = XCStringsCLI()
+        try cli.run(arguments: [
+            "--file", catalogURL.path,
+            "set",
+            "PLACEHOLDER",
+            "es",
+            "--state", "translated",
+            "--",
+            "--"
+        ])
+
+        let reloadedCatalog = try XCStringsCatalog.load(from: catalogURL)
+        XCTAssertEqual(try reloadedCatalog.value(for: "PLACEHOLDER", locale: "es"), "--")
+    }
 }
