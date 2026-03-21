@@ -113,6 +113,41 @@ final class XCStringsCatalogTests: XCTestCase {
         )
     }
 
+    func testSortedKeysCanFilterByExtractionState() throws {
+        var catalog = XCStringsCatalog(sourceLanguage: "en")
+
+        try catalog.addEntry(
+            key: "Camera_Front",
+            values: [
+                "en": "Front"
+            ],
+            extractionState: "manual",
+            state: "translated"
+        )
+
+        try catalog.addEntry(
+            key: "Camera_Rear",
+            values: [
+                "en": "Rear"
+            ],
+            extractionState: "stale",
+            state: "translated"
+        )
+
+        XCTAssertEqual(
+            catalog.sortedKeys(prefix: "Camera_", extractionState: "manual"),
+            ["Camera_Front"]
+        )
+        XCTAssertEqual(
+            catalog.sortedKeys(prefix: "Camera_", extractionState: "stale"),
+            ["Camera_Rear"]
+        )
+        XCTAssertEqual(
+            catalog.sortedKeys(prefix: "Camera_", state: "translated", extractionState: "stale"),
+            ["Camera_Rear"]
+        )
+    }
+
     func testMissingKeysSkipsNonTranslatableEntriesByDefault() throws {
         var catalog = XCStringsCatalog(sourceLanguage: "en")
 

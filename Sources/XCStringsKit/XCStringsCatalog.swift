@@ -256,10 +256,12 @@ public extension XCStringsCatalog {
     func sortedKeys(
         prefix: String? = nil,
         locale: String? = nil,
-        state: String? = nil
+        state: String? = nil,
+        extractionState: String? = nil
     ) -> [String] {
         sortedKeys(prefix: prefix).filter { key in
             matchesState(for: key, locale: locale, state: state)
+                && matchesExtractionState(for: key, extractionState: extractionState)
         }
     }
 
@@ -372,6 +374,14 @@ public extension XCStringsCatalog {
         return entry.localizations.values.contains { localization in
             localization.stringUnit?.state == state
         }
+    }
+
+    func matchesExtractionState(for key: String, extractionState: String?) -> Bool {
+        guard let extractionState else {
+            return true
+        }
+
+        return strings[key]?.extractionState == extractionState
     }
 }
 

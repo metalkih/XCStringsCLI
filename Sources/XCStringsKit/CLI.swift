@@ -101,10 +101,16 @@ public struct XCStringsCLI {
         let prefix = try parser.consumeOptionalValue(for: "--prefix")
         let locale = try parser.consumeOptionalValue(for: "--locale")
         let state = try parser.consumeOptionalValue(for: "--state")
+        let extractionState = try parser.consumeOptionalValue(for: "--extraction-state")
         try parser.ensureExhausted()
 
         let catalog = try XCStringsCatalog.load(from: catalogURL)
-        let keys = catalog.sortedKeys(prefix: prefix, locale: locale, state: state)
+        let keys = catalog.sortedKeys(
+            prefix: prefix,
+            locale: locale,
+            state: state,
+            extractionState: extractionState
+        )
 
         if format == .plain {
             if let locale {
@@ -125,7 +131,8 @@ public struct XCStringsCLI {
             let entry = catalog.strings[key]
             var item: [String: Any] = [
                 "key": key,
-                "should_translate": entry?.shouldTranslate ?? true
+                "should_translate": entry?.shouldTranslate ?? true,
+                "extraction_state": (entry?.extractionState as Any?) ?? NSNull()
             ]
 
             if let comment = entry?.comment {
@@ -158,7 +165,8 @@ public struct XCStringsCLI {
                 "filters": [
                     "prefix": (prefix as Any?) ?? NSNull(),
                     "locale": (locale as Any?) ?? NSNull(),
-                    "state": (state as Any?) ?? NSNull()
+                    "state": (state as Any?) ?? NSNull(),
+                    "extraction_state": (extractionState as Any?) ?? NSNull()
                 ],
                 "count": items.count,
                 "items": items,
@@ -679,11 +687,12 @@ public struct XCStringsCLI {
         [
             [
                 "name": "list",
-                "usage": "xcstrings --file PATH [--format FORMAT] list [--prefix PREFIX] [--locale LOCALE] [--state STATE]",
+                "usage": "xcstrings --file PATH [--format FORMAT] list [--prefix PREFIX] [--locale LOCALE] [--state STATE] [--extraction-state STATE]",
                 "purpose": "List keys, or key/value pairs when a locale is provided.",
                 "examples": [
                     "./xcstrings --file /absolute/path/to/Localizable.xcstrings list --prefix Camera_",
-                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings list --locale ko --state translated"
+                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings list --locale ko --state translated",
+                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings list --extraction-state stale"
                 ]
             ],
             [
@@ -748,7 +757,7 @@ public struct XCStringsCLI {
         guard let command else {
             return header + formatLine + """
             Usage:
-              xcstrings --file PATH [--format FORMAT] list [--prefix PREFIX] [--locale LOCALE] [--state STATE]
+              xcstrings --file PATH [--format FORMAT] list [--prefix PREFIX] [--locale LOCALE] [--state STATE] [--extraction-state STATE]
               xcstrings --file PATH [--format FORMAT] locales
               xcstrings --file PATH [--format FORMAT] get KEY [--locale LOCALE]
               xcstrings --file PATH [--format FORMAT] set KEY LOCALE VALUE [--state STATE] [--no-create]
@@ -760,6 +769,7 @@ public struct XCStringsCLI {
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings missing ko
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings get Camera_Front
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings --format json list --locale ko --state translated
+              ./xcstrings --file /absolute/path/to/Localizable.xcstrings list --extraction-state stale
             """
         }
 

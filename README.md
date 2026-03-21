@@ -9,6 +9,7 @@
 ```bash
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings list
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings list --state translated --locale ko
+swift run xcstrings --file /absolute/path/to/Localizable.xcstrings list --extraction-state stale
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings --format json get Camera_Front
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings get Camera_Front
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings set Camera_Front ko 전면
@@ -37,6 +38,7 @@ swift run xcstrings get --help
 지원 명령:
 
 - `list`: 키 목록 출력. `--locale`를 주면 `key<TAB>value`, `--state`로 locale별 `stringUnit.state` 필터 가능
+- `list`: 키 목록 출력. `--locale`를 주면 `key<TAB>value`, `--state`로 locale별 `stringUnit.state`, `--extraction-state`로 entry-level `extractionState` 필터 가능
 - `locales`: catalog에 존재하는 locale 목록 출력
 - `get`: 특정 키 조회. `--locale` 없으면 모든 locale 출력
 - `set`: 단일 locale 값 업데이트. 키가 없으면 기본적으로 `manual` entry 생성
