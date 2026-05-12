@@ -285,7 +285,7 @@ public extension XCStringsCatalog {
         key: String,
         values: [String: String],
         comment: String? = nil,
-        extractionState: String? = "manual",
+        extractionState: String? = nil,
         state: String = "translated"
     ) throws {
         guard strings[key] == nil else {
@@ -320,10 +320,10 @@ public extension XCStringsCatalog {
                 throw XCStringsError.keyNotFound(key)
             }
 
-            strings[key] = XCStringEntry(extractionState: "manual")
+            strings[key] = XCStringEntry()
         }
 
-        var entry = strings[key] ?? XCStringEntry(extractionState: "manual")
+        var entry = strings[key] ?? XCStringEntry()
         var localization = entry.localizations[locale] ?? XCStringLocalization()
         localization.stringUnit = XCStringUnit(state: state, value: value)
         entry.localizations[locale] = localization

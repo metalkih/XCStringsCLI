@@ -284,7 +284,11 @@ public struct XCStringsCLI {
             state: state,
             createIfNeeded: !noCreate
         )
-        try catalog.save(to: catalogURL)
+        if let entry = catalog.strings[key] {
+            var editor = try XCStringsCatalogFileEditor(url: catalogURL)
+            try editor.upsertEntry(key: key, entry: entry)
+            try editor.write(to: catalogURL)
+        }
 
         if format == .plain {
             print("Updated \(key) [\(locale)]")
@@ -315,7 +319,7 @@ public struct XCStringsCLI {
         var parser = parser
         let key = try parser.consumeRequiredPositional("key")
         let comment = try parser.consumeOptionalValue(for: "--comment")
-        let extractionState = try parser.consumeOptionalValue(for: "--extraction-state") ?? "manual"
+        let extractionState = try parser.consumeOptionalValue(for: "--extraction-state")
         let state = try parser.consumeOptionalValue(for: "--state") ?? "translated"
         let translations = try parser.consumeRepeatedValues(for: "--translation")
         try parser.ensureExhausted()
@@ -333,7 +337,11 @@ public struct XCStringsCLI {
             extractionState: extractionState,
             state: state
         )
-        try catalog.save(to: catalogURL)
+        if let entry = catalog.strings[key] {
+            var editor = try XCStringsCatalogFileEditor(url: catalogURL)
+            try editor.upsertEntry(key: key, entry: entry)
+            try editor.write(to: catalogURL)
+        }
 
         if format == .plain {
             print("Added \(key)")
@@ -357,7 +365,7 @@ public struct XCStringsCLI {
                 "result": "added",
                 "key": key,
                 "comment": (comment as Any?) ?? NSNull(),
-                "extraction_state": extractionState,
+                "extraction_state": (extractionState as Any?) ?? NSNull(),
                 "localizations": items,
                 "next_steps": [
                     "./xcstrings get \(Self.shellQuote(key))",
@@ -373,13 +381,14 @@ public struct XCStringsCLI {
         let key = try parser.consumeRequiredPositional("key")
         try parser.ensureExhausted()
 
-        var catalog = try XCStringsCatalog.load(from: catalogURL)
+        let catalog = try XCStringsCatalog.load(from: catalogURL)
         guard let entry = catalog.strings[key] else {
             throw XCStringsError.keyNotFound(key)
         }
         let deletedLocales = entry.localizations.keys.sorted()
-        try catalog.deleteEntry(key: key)
-        try catalog.save(to: catalogURL)
+        var editor = try XCStringsCatalogFileEditor(url: catalogURL)
+        try editor.deleteEntry(key: key)
+        try editor.write(to: catalogURL)
 
         if format == .plain {
             print("Deleted \(key)")
@@ -791,6 +800,7 @@ public struct XCStringsCLI {
                 "Default output is structured text with stable field names.",
                 "--file /absolute/path/to/Localizable.xcstrings is required.",
                 "Use --format json for machine parsing or --format plain for compact shell-friendly output.",
+                "set, add, and delete update only the affected entry in place instead of sorting the entire catalog.",
                 "missing excludes shouldTranslate:false entries unless --include-non-translatable is passed."
             ],
             "commands": commands,
@@ -856,7 +866,7 @@ public struct XCStringsCLI {
             [
                 "name": "add",
                 "usage": "xcstrings --file PATH [--format FORMAT] add KEY --translation LOCALE=VALUE [--translation LOCALE=VALUE ...] [--comment TEXT] [--extraction-state STATE] [--state STATE]",
-                "purpose": "Add a new manual key with one or more locale translations.",
+                "purpose": "Add a new key with one or more locale translations.",
                 "examples": [
                     "./xcstrings --file /absolute/path/to/Localizable.xcstrings add Common_Hello --translation en=Hello --translation ko=안녕하세요",
                     "./xcstrings --file /absolute/path/to/Localizable.xcstrings add Browse --translation en=Browse --comment 'Files title'"

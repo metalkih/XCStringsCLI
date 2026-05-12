@@ -39,11 +39,10 @@ swift run xcstrings get --help
 
 지원 명령:
 
-- `list`: 키 목록 출력. `--locale`를 주면 `key<TAB>value`, `--state`로 locale별 `stringUnit.state` 필터 가능
 - `list`: 키 목록 출력. `--locale`를 주면 `key<TAB>value`, `--state`로 locale별 `stringUnit.state`, `--extraction-state`로 entry-level `extractionState` 필터 가능
 - `locales`: catalog에 존재하는 locale 목록 출력
 - `get`: 특정 키 조회. `--locale` 없으면 모든 locale 출력
-- `set`: 단일 locale 값 업데이트. 키가 없으면 기본적으로 `manual` entry 생성
+- `set`: 단일 locale 값 업데이트. 키가 없으면 새 entry 생성
 - `add`: 새 키 추가. `--translation locale=value`를 반복 전달
 - `delete`: 키 삭제
 - `missing`: 특정 locale이 비어 있거나 없는 키 출력. 기본적으로 `shouldTranslate: false` 항목은 제외
@@ -52,7 +51,7 @@ swift run xcstrings get --help
 
 주의:
 
-- 저장 시 JSON은 pretty-printed + sorted keys 형태로 정규화된다.
+- `set`, `add`, `delete`는 전체 파일을 재정렬하지 않고 대상 entry만 in-place로 갱신한다.
 - 독립 프로젝트로 사용할 때는 `--file /absolute/path/to/Localizable.xcstrings` 전달을 권장한다.
 - `--file` 없이 실행하면 현재 작업 디렉터리 기준으로 일부 일반적인 위치를 자동 탐색한다.
 - 자동 탐색이 실패하면 `--file /abs/path/to/Localizable.xcstrings`를 넘기면 된다.
