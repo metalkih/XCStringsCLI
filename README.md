@@ -18,6 +18,7 @@ swift run xcstrings --file /absolute/path/to/Localizable.xcstrings add Common_He
   --translation ko=안녕하세요 \
   --translation ja=こんにちは \
   --comment "Greeting"
+swift run xcstrings --file /absolute/path/to/Localizable.xcstrings delete-stale
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings missing fr
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings missing ko --include-non-translatable
 swift run xcstrings --file /absolute/path/to/Localizable.xcstrings usages CONNECT_SERVER_FILL_MOCK_SERVER
@@ -45,13 +46,14 @@ swift run xcstrings get --help
 - `set`: 단일 locale 값 업데이트. 키가 없으면 새 entry 생성
 - `add`: 새 키 추가. `--translation locale=value`를 반복 전달
 - `delete`: 키 삭제
+- `delete-stale`: entry-level `extractionState: stale`인 키 삭제. 선택적으로 `--prefix` 사용
 - `missing`: 특정 locale이 비어 있거나 없는 키 출력. 기본적으로 `shouldTranslate: false` 항목은 제외
 - `usages`: 키가 generated symbol 또는 raw key 문자열로 실제 코드에서 참조되는지 확인
 - `unused`: generated symbol usage와 raw key usage가 모두 없는 키 목록 출력
 
 주의:
 
-- `set`, `add`, `delete`는 전체 파일을 재정렬하지 않고 대상 entry만 in-place로 갱신한다.
+- `set`, `add`, `delete`, `delete-stale`은 전체 파일을 재정렬하지 않고 대상 entry만 in-place로 갱신한다.
 - 독립 프로젝트로 사용할 때는 `--file /absolute/path/to/Localizable.xcstrings` 전달을 권장한다.
 - `--file` 없이 실행하면 현재 작업 디렉터리 기준으로 일부 일반적인 위치를 자동 탐색한다.
 - 자동 탐색이 실패하면 `--file /abs/path/to/Localizable.xcstrings`를 넘기면 된다.

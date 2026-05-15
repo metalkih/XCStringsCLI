@@ -289,6 +289,71 @@ final class XCStringsCatalogTests: XCTestCase {
         }
     }
 
+    func testCLISetPreservesExistingLocalizationOrder() throws {
+        try withTemporaryCatalog(
+            """
+            {
+              "sourceLanguage" : "en",
+              "strings" : {
+                "Greeting" : {
+                  "comment" : "Keep entry fields stable",
+                  "localizations" : {
+                    "ko" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "안녕하세요"
+                      }
+                    },
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "Hello"
+                      }
+                    },
+                    "ja" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "こんにちは"
+                      }
+                    }
+                  }
+                }
+              },
+              "version" : "1.0"
+            }
+            """
+        ) { catalogURL in
+            let cli = XCStringsCLI()
+            try cli.run(arguments: [
+                "--file", catalogURL.path,
+                "set",
+                "Greeting",
+                "en",
+                "Hi"
+            ])
+            try cli.run(arguments: [
+                "--file", catalogURL.path,
+                "set",
+                "Greeting",
+                "de",
+                "Hallo"
+            ])
+
+            let updated = try String(contentsOf: catalogURL, encoding: .utf8)
+            let koRange = try XCTUnwrap(updated.range(of: #"        "ko" : {"#))
+            let enRange = try XCTUnwrap(updated.range(of: #"        "en" : {"#))
+            let jaRange = try XCTUnwrap(updated.range(of: #"        "ja" : {"#))
+            let deRange = try XCTUnwrap(updated.range(of: #"        "de" : {"#))
+            XCTAssertLessThan(koRange.lowerBound, enRange.lowerBound)
+            XCTAssertLessThan(enRange.lowerBound, jaRange.lowerBound)
+            XCTAssertLessThan(jaRange.lowerBound, deRange.lowerBound)
+
+            let reloadedCatalog = try XCStringsCatalog.load(from: catalogURL)
+            XCTAssertEqual(try reloadedCatalog.value(for: "Greeting", locale: "en"), "Hi")
+            XCTAssertEqual(try reloadedCatalog.value(for: "Greeting", locale: "de"), "Hallo")
+        }
+    }
+
     func testCLIAddAppendsEntryInPlaceWithoutSortingExistingKeys() throws {
         try withTemporaryCatalog(
             """
@@ -338,6 +403,36 @@ final class XCStringsCatalogTests: XCTestCase {
             let reloadedCatalog = try XCStringsCatalog.load(from: catalogURL)
             XCTAssertEqual(try reloadedCatalog.value(for: "A_First", locale: "en"), "First")
             XCTAssertNil(reloadedCatalog.strings["A_First"]?.extractionState)
+        }
+    }
+
+    func testCLIAddPreservesTranslationArgumentOrder() throws {
+        try withTemporaryCatalog(
+            """
+            {
+              "sourceLanguage" : "en",
+              "strings" : {
+              },
+              "version" : "1.0"
+            }
+            """
+        ) { catalogURL in
+            let cli = XCStringsCLI()
+            try cli.run(arguments: [
+                "--file", catalogURL.path,
+                "add",
+                "Greeting",
+                "--translation", "ko=안녕하세요",
+                "--translation", "en=Hello",
+                "--translation", "ja=こんにちは"
+            ])
+
+            let updated = try String(contentsOf: catalogURL, encoding: .utf8)
+            let koRange = try XCTUnwrap(updated.range(of: #"        "ko" : {"#))
+            let enRange = try XCTUnwrap(updated.range(of: #"        "en" : {"#))
+            let jaRange = try XCTUnwrap(updated.range(of: #"        "ja" : {"#))
+            XCTAssertLessThan(koRange.lowerBound, enRange.lowerBound)
+            XCTAssertLessThan(enRange.lowerBound, jaRange.lowerBound)
         }
     }
 
@@ -426,6 +521,119 @@ final class XCStringsCatalogTests: XCTestCase {
             XCTAssertThrowsError(try reloadedCatalog.value(for: "B_Second", locale: "en"))
             XCTAssertEqual(try reloadedCatalog.value(for: "A_First", locale: "en"), "First")
             XCTAssertEqual(try reloadedCatalog.value(for: "C_Third", locale: "en"), "Third")
+        }
+    }
+
+    func testCLIDeleteStaleRemovesOnlyStaleEntriesInPlace() throws {
+        try withTemporaryCatalog(
+            """
+            {
+              "sourceLanguage" : "en",
+              "strings" : {
+                "Z_Last" : {
+                  "extractionState" : "manual",
+                  "localizations" : {
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "Zed"
+                      }
+                    }
+                  }
+                },
+                "B_Second" : {
+                  "comment" : "Second item",
+                  "extractionState" : "stale",
+                  "localizations" : {
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "Second"
+                      }
+                    }
+                  }
+                },
+                "A_First" : {
+                  "localizations" : {
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "First"
+                      }
+                    }
+                  }
+                }
+              },
+              "version" : "1.0"
+            }
+            """
+        ) { catalogURL in
+            let cli = XCStringsCLI()
+            try cli.run(arguments: [
+                "--file", catalogURL.path,
+                "delete-stale"
+            ])
+
+            let updated = try String(contentsOf: catalogURL, encoding: .utf8)
+            XCTAssertLessThan(
+                try XCTUnwrap(updated.range(of: "\"Z_Last\"")).lowerBound,
+                try XCTUnwrap(updated.range(of: "\"A_First\"")).lowerBound
+            )
+            XCTAssertTrue(updated.contains("\"extractionState\" : \"manual\""))
+            XCTAssertFalse(updated.contains("\"extractionState\" : \"stale\""))
+            XCTAssertFalse(updated.contains("\"B_Second\""))
+            XCTAssertFalse(updated.contains("\"comment\" : \"Second item\""))
+
+            let reloadedCatalog = try XCStringsCatalog.load(from: catalogURL)
+            XCTAssertEqual(reloadedCatalog.strings["Z_Last"]?.extractionState, "manual")
+            XCTAssertNil(reloadedCatalog.strings["B_Second"])
+            XCTAssertNil(reloadedCatalog.strings["A_First"]?.extractionState)
+        }
+    }
+
+    func testCLIDeleteStaleSupportsPrefix() throws {
+        try withTemporaryCatalog(
+            """
+            {
+              "sourceLanguage" : "en",
+              "strings" : {
+                "Camera_Front" : {
+                  "extractionState" : "stale",
+                  "localizations" : {
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "Front"
+                      }
+                    }
+                  }
+                },
+                "Other" : {
+                  "extractionState" : "stale",
+                  "localizations" : {
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "Other"
+                      }
+                    }
+                  }
+                }
+              },
+              "version" : "1.0"
+            }
+            """
+        ) { catalogURL in
+            let cli = XCStringsCLI()
+            try cli.run(arguments: [
+                "--file", catalogURL.path,
+                "delete-stale",
+                "--prefix", "Camera_"
+            ])
+
+            let reloadedCatalog = try XCStringsCatalog.load(from: catalogURL)
+            XCTAssertNil(reloadedCatalog.strings["Camera_Front"])
+            XCTAssertEqual(reloadedCatalog.strings["Other"]?.extractionState, "stale")
         }
     }
 

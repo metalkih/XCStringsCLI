@@ -45,26 +45,186 @@ struct XCStringsCatalogFileEditor {
         try validate()
     }
 
-    mutating func deleteEntry(key: String) throws {
+    mutating func addEntry(
+        key: String,
+        translations: [(locale: String, value: String)],
+        comment: String?,
+        extractionState: String?,
+        state: String
+    ) throws {
         let stringsObjectRange = try stringsObjectRange()
         let members = try objectMembers(in: stringsObjectRange)
-        guard let index = members.firstIndex(where: { $0.key == key }) else {
+        guard !members.contains(where: { $0.key == key }) else {
+            throw XCStringsError.keyAlreadyExists(key)
+        }
+
+        let entryValue = renderEntryValue(
+            translations: translations,
+            comment: comment,
+            extractionState: extractionState,
+            state: state
+        )
+        let memberText = renderMember(
+            key: key,
+            valueText: entryValue,
+            indentation: memberIndentation(in: stringsObjectRange, members: members)
+        )
+        insertMember(memberText, in: stringsObjectRange, members: members)
+        try validate()
+    }
+
+    @discardableResult
+    mutating func setLocalizationValue(
+        key: String,
+        locale: String,
+        value: String,
+        state: String
+    ) throws -> Bool {
+        let stringsObjectRange = try stringsObjectRange()
+        let stringMembers = try objectMembers(in: stringsObjectRange)
+        guard let stringMember = stringMembers.first(where: { $0.key == key }) else {
+            return false
+        }
+
+        let entryStart = skipWhitespace(from: stringMember.valueRange.lowerBound)
+        guard entryStart < text.endIndex, text[entryStart] == "{" else {
+            throw XCStringsCatalogFileEditError.invalidJSON("string entry is not an object")
+        }
+
+        let entryMembers = try objectMembers(in: stringMember.valueRange)
+        guard let localizationsMember = entryMembers.first(where: { $0.key == "localizations" }) else {
+            let localizationsValue = renderLocalizationsValue(
+                translations: [(locale: locale, value: value)],
+                state: state
+            )
+            let memberText = renderMember(
+                key: "localizations",
+                valueText: localizationsValue,
+                indentation: memberIndentation(in: stringMember.valueRange, members: entryMembers)
+            )
+            insertMember(memberText, in: stringMember.valueRange, members: entryMembers)
+            try validate()
+            return true
+        }
+
+        let localizationsStart = skipWhitespace(from: localizationsMember.valueRange.lowerBound)
+        guard localizationsStart < text.endIndex, text[localizationsStart] == "{" else {
+            throw XCStringsCatalogFileEditError.invalidJSON("localizations is not an object")
+        }
+
+        let localizationMembers = try objectMembers(in: localizationsMember.valueRange)
+        guard let localizationMember = localizationMembers.first(where: { $0.key == locale }) else {
+            let localizationValue = renderLocalizationValue(value: value, state: state)
+            let memberText = renderMember(
+                key: locale,
+                valueText: localizationValue,
+                indentation: memberIndentation(in: localizationsMember.valueRange, members: localizationMembers)
+            )
+            insertMember(memberText, in: localizationsMember.valueRange, members: localizationMembers)
+            try validate()
+            return true
+        }
+
+        let localizationStart = skipWhitespace(from: localizationMember.valueRange.lowerBound)
+        guard localizationStart < text.endIndex, text[localizationStart] == "{" else {
+            throw XCStringsCatalogFileEditError.invalidJSON("localization is not an object")
+        }
+
+        let localizationObjectMembers = try objectMembers(in: localizationMember.valueRange)
+        let stringUnitValue = renderStringUnitValue(value: value, state: state)
+        if let stringUnitMember = localizationObjectMembers.first(where: { $0.key == "stringUnit" }) {
+            let valueText = indentMultilineValue(
+                stringUnitValue,
+                continuationIndentation: indentation(before: stringUnitMember.keyRange.lowerBound)
+            )
+            text.replaceSubrange(stringUnitMember.valueRange, with: valueText)
+        } else {
+            let memberText = renderMember(
+                key: "stringUnit",
+                valueText: stringUnitValue,
+                indentation: memberIndentation(in: localizationMember.valueRange, members: localizationObjectMembers)
+            )
+            insertMember(memberText, in: localizationMember.valueRange, members: localizationObjectMembers)
+        }
+
+        try validate()
+        return true
+    }
+
+    mutating func deleteEntry(key: String) throws {
+        let deletedKeys = try deleteEntries(keys: [key])
+        guard !deletedKeys.isEmpty else {
             throw XCStringsCatalogFileEditError.keyNotFound(key)
         }
+    }
 
-        let member = members[index]
-        let deletionRange: Range<String.Index>
-        if let trailingCommaEnd = member.trailingCommaEnd {
-            deletionRange = member.leadingStart..<trailingCommaEnd
-        } else if index > 0, let previousCommaEnd = members[index - 1].trailingCommaEnd {
-            let commaStart = text.index(before: previousCommaEnd)
-            deletionRange = commaStart..<member.valueRange.upperBound
-        } else {
-            deletionRange = member.leadingStart..<member.valueRange.upperBound
+    @discardableResult
+    mutating func deleteEntries(keys: Set<String>) throws -> [String] {
+        guard !keys.isEmpty else {
+            return []
         }
 
-        text.removeSubrange(deletionRange)
+        let stringsObjectRange = try stringsObjectRange()
+        let members = try objectMembers(in: stringsObjectRange)
+        var removals: [(key: String, range: Range<String.Index>)] = []
+
+        for (index, member) in members.enumerated() where keys.contains(member.key) {
+            removals.append((
+                member.key,
+                deletionRange(for: member, at: index, in: members)
+            ))
+        }
+
+        for removal in removals.sorted(by: { $0.range.lowerBound > $1.range.lowerBound }) {
+            text.removeSubrange(removal.range)
+        }
+
         try validate()
+        return removals.map(\.key).sorted()
+    }
+
+    @discardableResult
+    mutating func deleteEntries(matchingExtractionState state: String, prefix: String? = nil) throws -> [String] {
+        let stringsObjectRange = try stringsObjectRange()
+        let members = try objectMembers(in: stringsObjectRange)
+        var removals: [(key: String, range: Range<String.Index>)] = []
+
+        for (index, member) in members.enumerated() {
+            if let prefix, !member.key.hasPrefix(prefix) {
+                continue
+            }
+
+            let valueStart = skipWhitespace(from: member.valueRange.lowerBound)
+            guard valueStart < text.endIndex, text[valueStart] == "{" else {
+                continue
+            }
+
+            let entryMembers = try objectMembers(in: member.valueRange)
+            guard let extractionStateIndex = entryMembers.firstIndex(where: { $0.key == "extractionState" }) else {
+                continue
+            }
+
+            let extractionStateMember = entryMembers[extractionStateIndex]
+            let extractionStateValueStart = skipWhitespace(from: extractionStateMember.valueRange.lowerBound)
+            guard extractionStateValueStart < text.endIndex, text[extractionStateValueStart] == "\"" else {
+                throw XCStringsCatalogFileEditError.invalidJSON("extractionState is not a string")
+            }
+
+            let extractionStateValue = try parseString(from: extractionStateValueStart).value
+            if extractionStateValue != state {
+                continue
+            }
+
+            let removalRange = deletionRange(for: member, at: index, in: members)
+            removals.append((member.key, removalRange))
+        }
+
+        for removal in removals.sorted(by: { $0.range.lowerBound > $1.range.lowerBound }) {
+            text.removeSubrange(removal.range)
+        }
+
+        try validate()
+        return removals.map(\.key).sorted()
     }
 
     func data() -> Data {
@@ -80,12 +240,20 @@ struct XCStringsCatalogFileEditor {
         in stringsObjectRange: Range<String.Index>,
         members: [JSONMember]
     ) throws {
+        insertMember(memberText, in: stringsObjectRange, members: members)
+    }
+
+    private mutating func insertMember(
+        _ memberText: String,
+        in objectRange: Range<String.Index>,
+        members: [JSONMember]
+    ) {
         if let lastMember = members.last {
             text.insert(contentsOf: ",\n\(memberText)", at: lastMember.valueRange.upperBound)
             return
         }
 
-        let closeBrace = text.index(before: stringsObjectRange.upperBound)
+        let closeBrace = text.index(before: objectRange.upperBound)
         let closingIndentation = indentation(before: closeBrace)
         text.insert(contentsOf: "\n\(memberText)\n\(closingIndentation)", at: closeBrace)
     }
@@ -140,8 +308,104 @@ struct XCStringsCatalogFileEditor {
             .joined(separator: "\n")
     }
 
+    private func memberIndentation(in objectRange: Range<String.Index>, members: [JSONMember]) -> String {
+        if let firstMember = members.first {
+            return indentation(before: firstMember.keyRange.lowerBound)
+        }
+
+        let closeBrace = text.index(before: objectRange.upperBound)
+        return indentation(before: closeBrace) + "  "
+    }
+
+    private func renderMember(key: String, valueText: String, indentation: String) -> String {
+        let keyText = jsonString(key)
+        let indentedValue = indentMultilineValue(valueText, continuationIndentation: indentation)
+        return "\(indentation)\(keyText) : \(indentedValue)"
+    }
+
+    private func renderEntryValue(
+        translations: [(locale: String, value: String)],
+        comment: String?,
+        extractionState: String?,
+        state: String
+    ) -> String {
+        var members: [String] = []
+
+        if let comment {
+            members.append(renderMember(key: "comment", valueText: jsonString(comment), indentation: "  "))
+        }
+
+        if let extractionState {
+            members.append(renderMember(key: "extractionState", valueText: jsonString(extractionState), indentation: "  "))
+        }
+
+        members.append(
+            renderMember(
+                key: "localizations",
+                valueText: renderLocalizationsValue(translations: translations, state: state),
+                indentation: "  "
+            )
+        )
+
+        return "{\n\(members.joined(separator: ",\n"))\n}"
+    }
+
+    private func renderLocalizationsValue(
+        translations: [(locale: String, value: String)],
+        state: String
+    ) -> String {
+        let localizationMembers = translations.map { translation in
+            renderMember(
+                key: translation.locale,
+                valueText: renderLocalizationValue(value: translation.value, state: state),
+                indentation: "  "
+            )
+        }
+
+        return "{\n\(localizationMembers.joined(separator: ",\n"))\n}"
+    }
+
+    private func renderLocalizationValue(value: String, state: String) -> String {
+        let stringUnitValue = indentMultilineValue(
+            renderStringUnitValue(value: value, state: state),
+            continuationIndentation: "  "
+        )
+        return "{\n  \"stringUnit\" : \(stringUnitValue)\n}"
+    }
+
+    private func renderStringUnitValue(value: String, state: String) -> String {
+        "{\n  \"state\" : \(jsonString(state)),\n  \"value\" : \(jsonString(value))\n}"
+    }
+
+    private func jsonString(_ value: String) -> String {
+        guard let data = try? JSONEncoder().encode(value),
+              let text = String(data: data, encoding: .utf8)
+        else {
+            return "\"\(value)\""
+        }
+
+        return text
+    }
+
     private func validate() throws {
         _ = try JSONDecoder().decode(XCStringsCatalog.self, from: data())
+    }
+
+    private func deletionRange(
+        for member: JSONMember,
+        at index: Int,
+        in members: [JSONMember]
+    ) -> Range<String.Index> {
+        if let trailingCommaEnd = member.trailingCommaEnd {
+            return member.leadingStart..<trailingCommaEnd
+        }
+
+        if index > 0, let previousCommaEnd = members[index - 1].trailingCommaEnd {
+            let commaStart = text.index(before: previousCommaEnd)
+            return commaStart..<member.valueRange.upperBound
+        }
+
+        return member.leadingStart..<member.valueRange.upperBound
     }
 }
 

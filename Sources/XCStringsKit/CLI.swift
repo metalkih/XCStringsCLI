@@ -50,6 +50,8 @@ public struct XCStringsCLI {
             try runAdd(parser: parser, catalogURL: catalogURL, format: format)
         case "delete":
             try runDelete(parser: parser, catalogURL: catalogURL, format: format)
+        case "delete-stale":
+            try runDeleteStale(parser: parser, catalogURL: catalogURL, format: format)
         case "missing":
             try runMissing(parser: parser, catalogURL: catalogURL, format: format)
         case "usages":
@@ -277,16 +279,31 @@ public struct XCStringsCLI {
 
         var catalog = try XCStringsCatalog.load(from: catalogURL)
         let createdEntry = catalog.strings[key] == nil
-        try catalog.setValue(
-            for: key,
-            locale: locale,
-            value: value,
-            state: state,
-            createIfNeeded: !noCreate
-        )
-        if let entry = catalog.strings[key] {
+        if createdEntry {
+            try catalog.setValue(
+                for: key,
+                locale: locale,
+                value: value,
+                state: state,
+                createIfNeeded: !noCreate
+            )
+        }
+
+        if createdEntry, let entry = catalog.strings[key] {
             var editor = try XCStringsCatalogFileEditor(url: catalogURL)
             try editor.upsertEntry(key: key, entry: entry)
+            try editor.write(to: catalogURL)
+        } else {
+            var editor = try XCStringsCatalogFileEditor(url: catalogURL)
+            let updated = try editor.setLocalizationValue(
+                key: key,
+                locale: locale,
+                value: value,
+                state: state
+            )
+            guard updated else {
+                throw XCStringsError.keyNotFound(key)
+            }
             try editor.write(to: catalogURL)
         }
 
@@ -321,38 +338,38 @@ public struct XCStringsCLI {
         let comment = try parser.consumeOptionalValue(for: "--comment")
         let extractionState = try parser.consumeOptionalValue(for: "--extraction-state")
         let state = try parser.consumeOptionalValue(for: "--state") ?? "translated"
-        let translations = try parser.consumeRepeatedValues(for: "--translation")
+        let translations = try Self.parseTranslationPairs(parser.consumeRepeatedValues(for: "--translation"))
         try parser.ensureExhausted()
 
         guard !translations.isEmpty else {
             throw CLIError.invalidArgument("add requires at least one --translation locale=value pair")
         }
 
-        let values = try Self.parseTranslations(translations)
-        var catalog = try XCStringsCatalog.load(from: catalogURL)
-        try catalog.addEntry(
+        let catalog = try XCStringsCatalog.load(from: catalogURL)
+        guard catalog.strings[key] == nil else {
+            throw XCStringsError.keyAlreadyExists(key)
+        }
+
+        var editor = try XCStringsCatalogFileEditor(url: catalogURL)
+        try editor.addEntry(
             key: key,
-            values: values,
+            translations: translations,
             comment: comment,
             extractionState: extractionState,
             state: state
         )
-        if let entry = catalog.strings[key] {
-            var editor = try XCStringsCatalogFileEditor(url: catalogURL)
-            try editor.upsertEntry(key: key, entry: entry)
-            try editor.write(to: catalogURL)
-        }
+        try editor.write(to: catalogURL)
 
         if format == .plain {
             print("Added \(key)")
             return
         }
 
-        let items = values.keys.sorted().map { locale in
+        let items = translations.map { translation in
             [
-                "locale": locale,
+                "locale": translation.locale,
                 "state": state,
-                "value": values[locale] ?? ""
+                "value": translation.value
             ]
         }
 
@@ -408,6 +425,48 @@ public struct XCStringsCLI {
                 "next_steps": [
                     "./xcstrings list --prefix \(Self.shellQuote(Self.prefixSuggestion(for: key)))",
                     "./xcstrings add \(Self.shellQuote(key)) --translation en=<value>"
+                ]
+            ],
+            format: format
+        )
+    }
+
+    private func runDeleteStale(parser: ArgumentParser, catalogURL: URL, format: OutputFormat) throws {
+        var parser = parser
+        let prefix = try parser.consumeOptionalValue(for: "--prefix")
+        try parser.ensureExhausted()
+
+        var editor = try XCStringsCatalogFileEditor(url: catalogURL)
+        let deletedKeys = try editor.deleteEntries(
+            matchingExtractionState: "stale",
+            prefix: prefix
+        )
+
+        if !deletedKeys.isEmpty {
+            try editor.write(to: catalogURL)
+        }
+
+        if format == .plain {
+            print("Deleted \(deletedKeys.count) stale entr\(deletedKeys.count == 1 ? "y" : "ies")")
+            return
+        }
+
+        emit(
+            [
+                "status": "ok",
+                "tool": "xcstrings",
+                "command": "delete-stale",
+                "file": catalogURL.path,
+                "result": "updated",
+                "filters": [
+                    "extraction_state": "stale",
+                    "prefix": (prefix as Any?) ?? NSNull()
+                ],
+                "deleted_count": deletedKeys.count,
+                "deleted_keys": deletedKeys,
+                "next_steps": [
+                    "./xcstrings list --extraction-state stale",
+                    "./xcstrings unused"
                 ]
             ],
             format: format
@@ -643,7 +702,11 @@ public struct XCStringsCLI {
     }
 
     private static func parseTranslations(_ rawValues: [String]) throws -> [String: String] {
-        var values: [String: String] = [:]
+        Dictionary(uniqueKeysWithValues: try parseTranslationPairs(rawValues).map { ($0.locale, $0.value) })
+    }
+
+    private static func parseTranslationPairs(_ rawValues: [String]) throws -> [(locale: String, value: String)] {
+        var pairs: [(locale: String, value: String)] = []
 
         for item in rawValues {
             let parts = item.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -658,10 +721,13 @@ public struct XCStringsCLI {
                 throw CLIError.invalidArgument("Invalid translation '\(item)'. Locale cannot be empty")
             }
 
-            values[locale] = value
+            if let existingIndex = pairs.firstIndex(where: { $0.locale == locale }) {
+                pairs.remove(at: existingIndex)
+            }
+            pairs.append((locale: locale, value: value))
         }
 
-        return values
+        return pairs
     }
 
     private static func resolveCatalogURL(filePath: String?) throws -> URL {
@@ -800,7 +866,7 @@ public struct XCStringsCLI {
                 "Default output is structured text with stable field names.",
                 "--file /absolute/path/to/Localizable.xcstrings is required.",
                 "Use --format json for machine parsing or --format plain for compact shell-friendly output.",
-                "set, add, and delete update only the affected entry in place instead of sorting the entire catalog.",
+                "set, add, delete, and delete-stale update only affected entries in place instead of sorting the entire catalog.",
                 "missing excludes shouldTranslate:false entries unless --include-non-translatable is passed."
             ],
             "commands": commands,
@@ -881,6 +947,15 @@ public struct XCStringsCLI {
                 ]
             ],
             [
+                "name": "delete-stale",
+                "usage": "xcstrings --file PATH [--format FORMAT] delete-stale [--prefix PREFIX]",
+                "purpose": "Delete entries marked with entry-level extractionState: stale.",
+                "examples": [
+                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings delete-stale",
+                    "./xcstrings --file /absolute/path/to/Localizable.xcstrings delete-stale --prefix Camera_"
+                ]
+            ],
+            [
                 "name": "missing",
                 "usage": "xcstrings --file PATH [--format FORMAT] missing LOCALE [--prefix PREFIX] [--include-non-translatable]",
                 "purpose": "Show keys with no value or an empty value for the requested locale.",
@@ -923,6 +998,7 @@ public struct XCStringsCLI {
               xcstrings --file PATH [--format FORMAT] set KEY LOCALE VALUE [--state STATE] [--no-create]
               xcstrings --file PATH [--format FORMAT] add KEY --translation LOCALE=VALUE [--translation LOCALE=VALUE ...] [--comment TEXT] [--extraction-state STATE] [--state STATE]
               xcstrings --file PATH [--format FORMAT] delete KEY
+              xcstrings --file PATH [--format FORMAT] delete-stale [--prefix PREFIX]
               xcstrings --file PATH [--format FORMAT] missing LOCALE [--prefix PREFIX] [--include-non-translatable]
               xcstrings --file PATH [--format FORMAT] usages KEY [--source-root PATH] [--build-root PATH]
               xcstrings --file PATH [--format FORMAT] unused [--prefix PREFIX] [--source-root PATH] [--build-root PATH]
@@ -932,6 +1008,7 @@ public struct XCStringsCLI {
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings get Camera_Front
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings --format json list --locale ko --state translated
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings list --extraction-state stale
+              ./xcstrings --file /absolute/path/to/Localizable.xcstrings delete-stale
               ./xcstrings --file /absolute/path/to/Localizable.xcstrings usages CONNECT_SERVER_FILL_MOCK_SERVER
             """
         }
@@ -1037,6 +1114,7 @@ public struct XCStringsCLI {
         "set",
         "add",
         "delete",
+        "delete-stale",
         "missing",
         "usages",
         "unused"
