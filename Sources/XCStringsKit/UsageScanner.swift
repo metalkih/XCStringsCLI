@@ -1,11 +1,40 @@
 import Foundation
 
+enum GeneratedSymbolKind: String, Equatable {
+    case property = "var"
+    case function = "func"
+}
+
+struct GeneratedSymbolDefinition: Equatable {
+    let key: String
+    let symbol: String
+    let kind: GeneratedSymbolKind
+    let filePath: String
+}
+
 struct KeyUsageReport: Equatable {
     let key: String
     let symbol: String
+    let symbolKind: GeneratedSymbolKind?
     let generatedSymbolDefinitions: [String]
     let symbolUsages: [String]
     let rawKeyUsages: [String]
+
+    init(
+        key: String,
+        symbol: String,
+        symbolKind: GeneratedSymbolKind? = nil,
+        generatedSymbolDefinitions: [String],
+        symbolUsages: [String],
+        rawKeyUsages: [String]
+    ) {
+        self.key = key
+        self.symbol = symbol
+        self.symbolKind = symbolKind
+        self.generatedSymbolDefinitions = generatedSymbolDefinitions
+        self.symbolUsages = symbolUsages
+        self.rawKeyUsages = rawKeyUsages
+    }
 
     var isUnusedCandidate: Bool {
         symbolUsages.isEmpty && rawKeyUsages.isEmpty
@@ -18,61 +47,119 @@ struct CatalogUsageScanner {
         let contents: String
     }
 
+    private static let formatSpecifierRegex = try! NSRegularExpression(
+        pattern: #"%(?:[0-9]+\$)?[-+#0 ]*(?:\*|[0-9]+)?(?:\.(?:\*|[0-9]+))?(?:hh|h|ll|l|q|L|z|t|j)?[@dDuUxXoOfeEgGcCsSpPaAF%]"#
+    )
+
+    private static let declarationHeaderRegex = try! NSRegularExpression(
+        pattern: #"\bstatic\s+(var|func)\s+(?:`([^`]+)`|([\p{L}_][\p{L}\p{N}_]*))"#
+    )
+
     private let sourceFiles: [SourceFile]
     private let generatedSymbolFiles: [SourceFile]
+    private let generatedDefinitionsByKey: [String: [GeneratedSymbolDefinition]]
 
-    init(sourceRoot: URL, buildRoot: URL?) {
+    init(sourceRoot: URL, buildRoot: URL?, tableName: String? = nil) {
         self.sourceFiles = Self.loadFiles(
             under: sourceRoot,
             allowedExtensions: ["swift", "m", "mm", "h", "hpp"],
-            fileNamePrefix: nil
+            fileNamePrefix: nil,
+            excludingFileNamePrefix: "GeneratedStringSymbols_"
         )
 
         if let buildRoot {
+            let exactFileName = tableName.flatMap { name in
+                name.isEmpty ? nil : "GeneratedStringSymbols_\(name).swift"
+            }
             self.generatedSymbolFiles = Self.loadFiles(
                 under: buildRoot,
                 allowedExtensions: ["swift"],
-                fileNamePrefix: "GeneratedStringSymbols_"
+                fileNamePrefix: "GeneratedStringSymbols_",
+                exactFileName: exactFileName
             )
         } else {
             self.generatedSymbolFiles = []
         }
+
+        var definitionsByKey: [String: [GeneratedSymbolDefinition]] = [:]
+        for file in self.generatedSymbolFiles {
+            for definition in Self.parseGeneratedSymbols(from: file) {
+                definitionsByKey[definition.key, default: []].append(definition)
+            }
+        }
+        self.generatedDefinitionsByKey = definitionsByKey
     }
 
     func report(for key: String) -> KeyUsageReport {
-        let symbol = Self.keyToSymbol(key)
-        let symbolRegex = try? NSRegularExpression(
-            pattern: "(?:\\.|LocalizedStringResource\\.)\(NSRegularExpression.escapedPattern(for: symbol))\\b"
-        )
-        let generatedRegex = try? NSRegularExpression(
-            pattern: "static\\s+var\\s+\(NSRegularExpression.escapedPattern(for: symbol))\\s*:\\s*LocalizedStringResource"
-        )
+        let matchedDefinitions = generatedDefinitionsByKey[key] ?? []
+        let primarySymbol: String
+        let primaryKind: GeneratedSymbolKind?
+        let generatedDefinitionPaths: [String]
+        let symbolRegexes: [NSRegularExpression]
 
-        let generatedSymbolDefinitions: [String] = generatedSymbolFiles.compactMap { file -> String? in
-            guard Self.matches(regex: generatedRegex, in: file.contents) else {
-                return nil
+        if !matchedDefinitions.isEmpty {
+            primarySymbol = matchedDefinitions[0].symbol
+            primaryKind = matchedDefinitions[0].kind
+            generatedDefinitionPaths = Array(Set(matchedDefinitions.map(\.filePath))).sorted()
+
+            var seenPairs = Set<String>()
+            var regexes: [NSRegularExpression] = []
+            for definition in matchedDefinitions {
+                let pairKey = "\(definition.kind.rawValue):\(definition.symbol)"
+                guard seenPairs.insert(pairKey).inserted else {
+                    continue
+                }
+                if let regex = Self.usageRegex(for: definition.symbol, kind: definition.kind) {
+                    regexes.append(regex)
+                }
             }
-            return file.path
+            symbolRegexes = regexes
+        } else {
+            let predicted = Self.predictedSymbol(for: key)
+            primarySymbol = predicted ?? ""
+            primaryKind = nil
+            generatedDefinitionPaths = []
+            if let predicted, let regex = Self.usageRegex(for: predicted, kind: nil) {
+                symbolRegexes = [regex]
+            } else {
+                symbolRegexes = []
+            }
         }
 
-        let symbolUsages: [String] = sourceFiles.compactMap { file -> String? in
-            guard Self.matches(regex: symbolRegex, in: file.contents) else {
-                return nil
+        let symbolUsages: [String]
+        if symbolRegexes.isEmpty {
+            symbolUsages = []
+        } else {
+            symbolUsages = sourceFiles.compactMap { file -> String? in
+                guard symbolRegexes.contains(where: { Self.matches(regex: $0, in: file.contents) }) else {
+                    return nil
+                }
+                return file.path
             }
-            return file.path
         }
 
-        let rawKeyUsages: [String] = sourceFiles.compactMap { file -> String? in
-            guard file.contents.contains(key) else {
+        let rawKeyUsages: [String]
+        if key.isEmpty {
+            rawKeyUsages = []
+        } else {
+            let escapedQuotedKey = Self.quotedSwiftStringLiteral(key)
+            let literalQuotedKey = "\"\(key)\""
+            rawKeyUsages = sourceFiles.compactMap { file -> String? in
+                if file.contents.contains(escapedQuotedKey) {
+                    return file.path
+                }
+                if literalQuotedKey != escapedQuotedKey && file.contents.contains(literalQuotedKey) {
+                    return file.path
+                }
                 return nil
             }
-            return file.path
         }
 
         return KeyUsageReport(
             key: key,
-            symbol: symbol,
-            generatedSymbolDefinitions: generatedSymbolDefinitions.sorted(),
+            symbol: primarySymbol,
+            symbolKind: primaryKind,
+            generatedSymbolDefinitions: generatedDefinitionPaths,
             symbolUsages: symbolUsages.sorted(),
             rawKeyUsages: rawKeyUsages.sorted()
         )
@@ -82,27 +169,436 @@ struct CatalogUsageScanner {
         keys.filter { report(for: $0).isUnusedCandidate }
     }
 
-    static func keyToSymbol(_ key: String) -> String {
-        let parts = key
-            .split(separator: "_")
-            .map { String($0).lowercased() }
+    static func predictedSymbol(for key: String) -> String? {
+        let range = NSRange(key.startIndex..<key.endIndex, in: key)
+        let stripped = formatSpecifierRegex.stringByReplacingMatches(
+            in: key,
+            options: [],
+            range: range,
+            withTemplate: " "
+        )
 
-        guard let first = parts.first else {
-            return ""
+        let rawSegments = stripped.split { !($0.isLetter || $0.isNumber) }
+        var tokens: [String] = []
+
+        for segment in rawSegments {
+            tokens.append(contentsOf: splitCamelCase(String(segment)))
         }
 
-        let tail = parts.dropFirst().map { part in
+        guard let first = tokens.first else {
+            return nil
+        }
+
+        let tail = tokens.dropFirst().map { part -> String in
             guard let firstCharacter = part.first else { return "" }
-            return firstCharacter.uppercased() + part.dropFirst()
+            return firstCharacter.uppercased() + part.dropFirst().lowercased()
         }
 
-        return ([first] + tail).joined()
+        let candidate = ([first.lowercased()] + tail).joined()
+        guard isValidSwiftSymbol(candidate) else {
+            return nil
+        }
+
+        return candidate
+    }
+
+    static func keyToSymbol(_ key: String) -> String {
+        predictedSymbol(for: key) ?? ""
+    }
+
+    static func isValidSwiftSymbol(_ symbol: String) -> Bool {
+        guard let first = symbol.first, first.isLetter else {
+            return false
+        }
+
+        return symbol.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    private static func splitCamelCase(_ segment: String) -> [String] {
+        let chars = Array(segment)
+        guard !chars.isEmpty else { return [] }
+
+        var words: [String] = []
+        var start = 0
+
+        for index in 1..<chars.count {
+            let current = chars[index]
+            let previous = chars[index - 1]
+            let nextIsLower = index + 1 < chars.count && chars[index + 1].isLowercase
+
+            let isBoundary = current.isUppercase && (
+                previous.isLowercase
+                    || previous.isNumber
+                    || (previous.isUppercase && nextIsLower)
+            )
+
+            if isBoundary {
+                words.append(String(chars[start..<index]))
+                start = index
+            }
+        }
+
+        words.append(String(chars[start..<chars.count]))
+        return words
+    }
+
+    private static func usageRegex(for symbol: String, kind: GeneratedSymbolKind?) -> NSRegularExpression? {
+        guard !symbol.isEmpty else {
+            return nil
+        }
+
+        let escaped = NSRegularExpression.escapedPattern(for: symbol)
+        let pattern: String
+        switch kind {
+        case .function:
+            pattern = #"(?:LocalizedStringResource(?:\.[\p{L}\p{N}_]+)*\.`?"#
+                + escaped
+                + #"`?(?![\p{L}\p{N}_])|\.`?"#
+                + escaped
+                + #"`?\s*\()"#
+        case .property, nil:
+            pattern = #"(?:\.|LocalizedStringResource\.)`?"#
+                + escaped
+                + #"`?(?![\p{L}\p{N}_])"#
+        }
+
+        return try? NSRegularExpression(pattern: pattern)
+    }
+
+    private static func parseGeneratedSymbols(from file: SourceFile) -> [GeneratedSymbolDefinition] {
+        let contents = file.contents
+        let fullRange = NSRange(contents.startIndex..<contents.endIndex, in: contents)
+        let matches = declarationHeaderRegex.matches(in: contents, options: [], range: fullRange)
+        var definitions: [GeneratedSymbolDefinition] = []
+
+        for match in matches {
+            guard let kindRange = Range(match.range(at: 1), in: contents),
+                  let kind = GeneratedSymbolKind(rawValue: String(contents[kindRange])),
+                  let matchRange = Range(match.range, in: contents)
+            else {
+                continue
+            }
+
+            let symbol: String
+            if let backtickRange = Range(match.range(at: 2), in: contents) {
+                symbol = String(contents[backtickRange])
+            } else if let identRange = Range(match.range(at: 3), in: contents) {
+                symbol = String(contents[identRange])
+            } else {
+                continue
+            }
+
+            var cursor = skipWhitespaceAndComments(in: contents, from: matchRange.upperBound)
+
+            switch kind {
+            case .property:
+                guard cursor < contents.endIndex, contents[cursor] == ":" else {
+                    continue
+                }
+                cursor = skipWhitespaceAndComments(in: contents, from: contents.index(after: cursor))
+            case .function:
+                guard cursor < contents.endIndex, contents[cursor] == "(" else {
+                    continue
+                }
+                guard let afterParams = matchBalancedDelimiter(in: contents, from: cursor, open: "(", close: ")") else {
+                    continue
+                }
+                cursor = skipWhitespaceAndComments(in: contents, from: afterParams)
+                guard contents[cursor...].hasPrefix("->") else {
+                    continue
+                }
+                cursor = skipWhitespaceAndComments(in: contents, from: contents.index(cursor, offsetBy: 2))
+            }
+
+            if contents[cursor...].hasPrefix("Foundation.") {
+                cursor = contents.index(cursor, offsetBy: "Foundation.".count)
+            }
+            guard contents[cursor...].hasPrefix("LocalizedStringResource") else {
+                continue
+            }
+            cursor = contents.index(cursor, offsetBy: "LocalizedStringResource".count)
+            cursor = skipWhitespaceAndComments(in: contents, from: cursor)
+
+            guard cursor < contents.endIndex, contents[cursor] == "{" else {
+                continue
+            }
+            guard let bodyEnd = matchBalancedDelimiter(in: contents, from: cursor, open: "{", close: "}") else {
+                continue
+            }
+
+            let body = contents[cursor..<bodyEnd]
+            if let key = extractLocalizedStringResourceKey(from: body) {
+                definitions.append(
+                    GeneratedSymbolDefinition(
+                        key: key,
+                        symbol: symbol,
+                        kind: kind,
+                        filePath: file.path
+                    )
+                )
+            }
+        }
+
+        return definitions
+    }
+
+    private static func extractLocalizedStringResourceKey(from body: Substring) -> String? {
+        var searchStart = body.startIndex
+
+        while let callRange = body.range(of: "LocalizedStringResource(", range: searchStart..<body.endIndex) {
+            var cursor = skipWhitespaceAndComments(in: body, from: callRange.upperBound)
+
+            for label in ["stringLiteral", "key"] {
+                if body[cursor...].hasPrefix(label) {
+                    let afterLabel = skipWhitespaceAndComments(
+                        in: body,
+                        from: body.index(cursor, offsetBy: label.count)
+                    )
+                    if afterLabel < body.endIndex, body[afterLabel] == ":" {
+                        cursor = skipWhitespaceAndComments(in: body, from: body.index(after: afterLabel))
+                        break
+                    }
+                }
+            }
+
+            if cursor < body.endIndex, body[cursor] == "\"",
+               let parsed = parseSwiftStringLiteral(in: body, from: cursor) {
+                return parsed.value
+            }
+
+            searchStart = callRange.upperBound
+        }
+
+        return nil
+    }
+
+    private static func parseSwiftStringLiteral<S: StringProtocol>(
+        in text: S,
+        from start: S.Index
+    ) -> (value: String, end: S.Index)? {
+        guard start < text.endIndex, text[start] == "\"" else {
+            return nil
+        }
+
+        var result = ""
+        var cursor = text.index(after: start)
+
+        while cursor < text.endIndex {
+            let char = text[cursor]
+            if char == "\"" {
+                return (result, text.index(after: cursor))
+            }
+
+            if char == "\\" {
+                let next = text.index(after: cursor)
+                guard next < text.endIndex else {
+                    return nil
+                }
+
+                let escaped = text[next]
+                switch escaped {
+                case "\\":
+                    result.append("\\")
+                    cursor = text.index(after: next)
+                case "\"":
+                    result.append("\"")
+                    cursor = text.index(after: next)
+                case "'":
+                    result.append("'")
+                    cursor = text.index(after: next)
+                case "n":
+                    result.append("\n")
+                    cursor = text.index(after: next)
+                case "r":
+                    result.append("\r")
+                    cursor = text.index(after: next)
+                case "t":
+                    result.append("\t")
+                    cursor = text.index(after: next)
+                case "0":
+                    result.append("\0")
+                    cursor = text.index(after: next)
+                case "u":
+                    let braceStart = text.index(after: next)
+                    guard braceStart < text.endIndex, text[braceStart] == "{" else {
+                        return nil
+                    }
+                    let hexStart = text.index(after: braceStart)
+                    guard let braceEnd = text[hexStart...].firstIndex(of: "}") else {
+                        return nil
+                    }
+                    let hex = String(text[hexStart..<braceEnd])
+                    guard let scalarValue = UInt32(hex, radix: 16),
+                          let scalar = UnicodeScalar(scalarValue)
+                    else {
+                        return nil
+                    }
+                    result.unicodeScalars.append(scalar)
+                    cursor = text.index(after: braceEnd)
+                default:
+                    result.append(escaped)
+                    cursor = text.index(after: next)
+                }
+                continue
+            }
+
+            result.append(char)
+            cursor = text.index(after: cursor)
+        }
+
+        return nil
+    }
+
+    private static func matchBalancedDelimiter<S: StringProtocol>(
+        in text: S,
+        from start: S.Index,
+        open: Character,
+        close: Character
+    ) -> S.Index? {
+        guard start < text.endIndex, text[start] == open else {
+            return nil
+        }
+
+        var depth = 0
+        var cursor = start
+
+        while cursor < text.endIndex {
+            let char = text[cursor]
+
+            if char == "\"" {
+                guard let afterString = skipSwiftStringLiteral(in: text, from: cursor) else {
+                    return nil
+                }
+                cursor = afterString
+                continue
+            }
+
+            if char == "/" {
+                let next = text.index(after: cursor)
+                if next < text.endIndex, text[next] == "/" {
+                    cursor = text[next...].firstIndex(of: "\n") ?? text.endIndex
+                    continue
+                }
+                if next < text.endIndex, text[next] == "*" {
+                    let afterOpen = text.index(after: next)
+                    if let closeRange = text.range(of: "*/", range: afterOpen..<text.endIndex) {
+                        cursor = closeRange.upperBound
+                        continue
+                    }
+                    return nil
+                }
+            }
+
+            if char == open {
+                depth += 1
+            } else if char == close {
+                depth -= 1
+                if depth == 0 {
+                    return text.index(after: cursor)
+                }
+            }
+
+            cursor = text.index(after: cursor)
+        }
+
+        return nil
+    }
+
+    private static func skipSwiftStringLiteral<S: StringProtocol>(
+        in text: S,
+        from start: S.Index
+    ) -> S.Index? {
+        guard start < text.endIndex, text[start] == "\"" else {
+            return nil
+        }
+
+        var cursor = text.index(after: start)
+
+        while cursor < text.endIndex {
+            let char = text[cursor]
+            if char == "\"" {
+                return text.index(after: cursor)
+            }
+
+            if char == "\\" {
+                let next = text.index(after: cursor)
+                guard next < text.endIndex else {
+                    return nil
+                }
+
+                if text[next] == "(" {
+                    guard let afterInterpolation = matchBalancedDelimiter(
+                        in: text,
+                        from: next,
+                        open: "(",
+                        close: ")"
+                    ) else {
+                        return nil
+                    }
+                    cursor = afterInterpolation
+                    continue
+                }
+
+                cursor = text.index(after: next)
+                continue
+            }
+
+            cursor = text.index(after: cursor)
+        }
+
+        return nil
+    }
+
+    private static func skipWhitespaceAndComments<S: StringProtocol>(
+        in text: S,
+        from start: S.Index
+    ) -> S.Index {
+        var cursor = start
+
+        while cursor < text.endIndex {
+            let char = text[cursor]
+            if char.isWhitespace {
+                cursor = text.index(after: cursor)
+                continue
+            }
+
+            if char == "/" {
+                let next = text.index(after: cursor)
+                if next < text.endIndex, text[next] == "/" {
+                    cursor = text[next...].firstIndex(of: "\n") ?? text.endIndex
+                    continue
+                }
+                if next < text.endIndex, text[next] == "*" {
+                    let afterOpen = text.index(after: next)
+                    if let closeRange = text.range(of: "*/", range: afterOpen..<text.endIndex) {
+                        cursor = closeRange.upperBound
+                        continue
+                    }
+                    return text.endIndex
+                }
+            }
+
+            break
+        }
+
+        return cursor
+    }
+
+    private static func quotedSwiftStringLiteral(_ value: String) -> String {
+        var escaped = value.replacingOccurrences(of: "\\", with: "\\\\")
+        escaped = escaped.replacingOccurrences(of: "\"", with: "\\\"")
+        escaped = escaped.replacingOccurrences(of: "\n", with: "\\n")
+        escaped = escaped.replacingOccurrences(of: "\r", with: "\\r")
+        escaped = escaped.replacingOccurrences(of: "\t", with: "\\t")
+        return "\"\(escaped)\""
     }
 
     private static func loadFiles(
         under root: URL,
         allowedExtensions: Set<String>,
-        fileNamePrefix: String?
+        fileNamePrefix: String?,
+        exactFileName: String? = nil,
+        excludingFileNamePrefix: String? = nil
     ) -> [SourceFile] {
         guard FileManager.default.fileExists(atPath: root.path) else {
             return []
@@ -127,8 +623,16 @@ struct CatalogUsageScanner {
                 continue
             }
 
-            if let fileNamePrefix,
-               !fileURL.lastPathComponent.hasPrefix(fileNamePrefix) {
+            let fileName = fileURL.lastPathComponent
+            if let exactFileName {
+                guard fileName == exactFileName else {
+                    continue
+                }
+            } else if let fileNamePrefix, !fileName.hasPrefix(fileNamePrefix) {
+                continue
+            }
+
+            if let excludingFileNamePrefix, fileName.hasPrefix(excludingFileNamePrefix) {
                 continue
             }
 

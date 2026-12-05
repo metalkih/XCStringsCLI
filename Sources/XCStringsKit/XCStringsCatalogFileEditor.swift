@@ -39,7 +39,7 @@ struct XCStringsCatalogFileEditor {
         if let member = members.first(where: { $0.key == key }) {
             text.replaceSubrange(member.valueRange, with: renderedEntry.valueText)
         } else {
-            try insertEntry(renderedEntry.memberText, in: stringsObjectRange, members: members)
+            try insertEntry(renderedEntry.memberText, key: key, in: stringsObjectRange, members: members)
         }
 
         try validate()
@@ -69,7 +69,7 @@ struct XCStringsCatalogFileEditor {
             valueText: entryValue,
             indentation: memberIndentation(in: stringsObjectRange, members: members)
         )
-        insertMember(memberText, in: stringsObjectRange, members: members)
+        insertMemberRespectingOrder(memberText, key: key, in: stringsObjectRange, members: members)
         try validate()
     }
 
@@ -120,7 +120,12 @@ struct XCStringsCatalogFileEditor {
                 valueText: localizationValue,
                 indentation: memberIndentation(in: localizationsMember.valueRange, members: localizationMembers)
             )
-            insertMember(memberText, in: localizationsMember.valueRange, members: localizationMembers)
+            insertMemberRespectingOrder(
+                memberText,
+                key: locale,
+                in: localizationsMember.valueRange,
+                members: localizationMembers
+            )
             try validate()
             return true
         }
@@ -166,28 +171,26 @@ struct XCStringsCatalogFileEditor {
 
         let stringsObjectRange = try stringsObjectRange()
         let members = try objectMembers(in: stringsObjectRange)
-        var removals: [(key: String, range: Range<String.Index>)] = []
+        var removedIndices: Set<Int> = []
+        var deletedKeys: [String] = []
 
         for (index, member) in members.enumerated() where keys.contains(member.key) {
-            removals.append((
-                member.key,
-                deletionRange(for: member, at: index, in: members)
-            ))
+            removedIndices.insert(index)
+            deletedKeys.append(member.key)
         }
 
-        for removal in removals.sorted(by: { $0.range.lowerBound > $1.range.lowerBound }) {
-            text.removeSubrange(removal.range)
-        }
+        removeMembers(at: removedIndices, in: stringsObjectRange, members: members)
 
         try validate()
-        return removals.map(\.key).sorted()
+        return deletedKeys.sorted()
     }
 
     @discardableResult
     mutating func deleteEntries(matchingExtractionState state: String, prefix: String? = nil) throws -> [String] {
         let stringsObjectRange = try stringsObjectRange()
         let members = try objectMembers(in: stringsObjectRange)
-        var removals: [(key: String, range: Range<String.Index>)] = []
+        var removedIndices: Set<Int> = []
+        var deletedKeys: [String] = []
 
         for (index, member) in members.enumerated() {
             if let prefix, !member.key.hasPrefix(prefix) {
@@ -215,16 +218,171 @@ struct XCStringsCatalogFileEditor {
                 continue
             }
 
-            let removalRange = deletionRange(for: member, at: index, in: members)
-            removals.append((member.key, removalRange))
+            removedIndices.insert(index)
+            deletedKeys.append(member.key)
         }
 
-        for removal in removals.sorted(by: { $0.range.lowerBound > $1.range.lowerBound }) {
-            text.removeSubrange(removal.range)
+        removeMembers(at: removedIndices, in: stringsObjectRange, members: members)
+
+        try validate()
+        return deletedKeys.sorted()
+    }
+
+    struct PromotedEntryResult: Equatable {
+        let key: String
+        let removedGeneratesSymbolFalse: Bool
+    }
+
+    @discardableResult
+    mutating func promoteEntriesToManual(keys: Set<String>) throws -> [PromotedEntryResult] {
+        guard !keys.isEmpty else {
+            return []
+        }
+
+        let stringsObjectRange = try stringsObjectRange()
+        let members = try objectMembers(in: stringsObjectRange)
+        let targets = members.filter { keys.contains($0.key) }
+        var results: [PromotedEntryResult] = []
+
+        for member in targets.reversed() {
+            let entryStart = skipWhitespace(from: member.valueRange.lowerBound)
+            guard entryStart < text.endIndex, text[entryStart] == "{" else {
+                throw XCStringsCatalogFileEditError.invalidJSON("string entry is not an object")
+            }
+
+            let entryRange = try valueRange(from: entryStart)
+            let entryMembers = try objectMembers(in: entryRange)
+            var removedGeneratesSymbolFalse = false
+
+            if let generatesSymbolIndex = entryMembers.firstIndex(where: { $0.key == "generatesSymbol" }) {
+                let rawValue = text[entryMembers[generatesSymbolIndex].valueRange]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if rawValue == "false" {
+                    removeMembers(at: [generatesSymbolIndex], in: entryRange, members: entryMembers)
+                    removedGeneratesSymbolFalse = true
+                }
+            }
+
+            let updatedEntryRange = try valueRange(from: entryStart)
+            let updatedEntryMembers = try objectMembers(in: updatedEntryRange)
+
+            if let extractionStateMember = updatedEntryMembers.first(where: { $0.key == "extractionState" }) {
+                text.replaceSubrange(extractionStateMember.valueRange, with: jsonString("manual"))
+            } else {
+                let indent = memberIndentation(in: updatedEntryRange, members: updatedEntryMembers)
+                let memberText = renderMember(
+                    key: "extractionState",
+                    valueText: jsonString("manual"),
+                    indentation: indent
+                )
+                insertMemberOrdered(
+                    memberText,
+                    key: "extractionState",
+                    in: updatedEntryRange,
+                    members: updatedEntryMembers
+                )
+            }
+
+            results.append(
+                PromotedEntryResult(
+                    key: member.key,
+                    removedGeneratesSymbolFalse: removedGeneratesSymbolFalse
+                )
+            )
         }
 
         try validate()
-        return removals.map(\.key).sorted()
+        return results.sorted { $0.key < $1.key }
+    }
+
+    struct RenameEntryResult: Equatable {
+        let oldKey: String
+        let newKey: String
+        let repositioned: Bool
+    }
+
+    @discardableResult
+    mutating func renameEntry(from oldKey: String, to newKey: String) throws -> RenameEntryResult {
+        let stringsObjectRange = try stringsObjectRange()
+        let members = try objectMembers(in: stringsObjectRange)
+
+        guard let oldIndex = members.firstIndex(where: { $0.key == oldKey }) else {
+            throw XCStringsError.keyNotFound(oldKey)
+        }
+        guard !members.contains(where: { $0.key == newKey }) else {
+            throw XCStringsError.keyAlreadyExists(newKey)
+        }
+
+        let oldMember = members[oldIndex]
+        let wasSorted = Self.isSorted(members)
+
+        if !wasSorted {
+            text.replaceSubrange(oldMember.keyRange, with: jsonString(newKey))
+            try validate()
+            return RenameEntryResult(oldKey: oldKey, newKey: newKey, repositioned: false)
+        }
+
+        let rawValueText = String(text[oldMember.valueRange])
+        let indent = indentation(before: oldMember.keyRange.lowerBound)
+        let memberText = "\(indent)\(jsonString(newKey)) : \(rawValueText)"
+
+        removeMembers(at: [oldIndex], in: stringsObjectRange, members: members)
+
+        let updatedStringsRange = try self.stringsObjectRange()
+        let updatedMembers = try objectMembers(in: updatedStringsRange)
+        let newIndex = updatedMembers.firstIndex(where: { Self.isKeyOrdered(newKey, before: $0.key) }) ?? updatedMembers.count
+        insertMemberOrdered(memberText, key: newKey, in: updatedStringsRange, members: updatedMembers)
+
+        try validate()
+        return RenameEntryResult(
+            oldKey: oldKey,
+            newKey: newKey,
+            repositioned: newIndex != oldIndex
+        )
+    }
+
+    struct SortEntriesResult: Equatable {
+        let wasAlreadySorted: Bool
+        let keyCount: Int
+        let movedKeys: [String]
+    }
+
+    @discardableResult
+    mutating func sortEntries() throws -> SortEntriesResult {
+        let stringsObjectRange = try stringsObjectRange()
+        let members = try objectMembers(in: stringsObjectRange)
+
+        if Self.isSorted(members) {
+            return SortEntriesResult(
+                wasAlreadySorted: true,
+                keyCount: members.count,
+                movedKeys: []
+            )
+        }
+
+        let sortedMembers = members.sorted { Self.isKeyOrdered($0.key, before: $1.key) }
+        let originalIndices = Dictionary(uniqueKeysWithValues: members.enumerated().map { ($0.element.key, $0.offset) })
+        let movedKeys = sortedMembers.enumerated().compactMap { newIndex, member -> String? in
+            originalIndices[member.key] == newIndex ? nil : member.key
+        }.sorted()
+
+        let indent = memberIndentation(in: stringsObjectRange, members: members)
+        let rebuiltMembers = sortedMembers.map { member -> String in
+            let rawMember = text[member.keyRange.lowerBound..<member.valueRange.upperBound]
+            return "\(indent)\(rawMember)"
+        }.joined(separator: ",\n")
+
+        let openContentStart = text.index(after: stringsObjectRange.lowerBound)
+        let closeBrace = text.index(before: stringsObjectRange.upperBound)
+        let closingIndentation = indentation(before: closeBrace)
+        text.replaceSubrange(openContentStart..<closeBrace, with: "\n\(rebuiltMembers)\n\(closingIndentation)")
+
+        try validate()
+        return SortEntriesResult(
+            wasAlreadySorted: false,
+            keyCount: members.count,
+            movedKeys: movedKeys
+        )
     }
 
     func data() -> Data {
@@ -237,10 +395,24 @@ struct XCStringsCatalogFileEditor {
 
     private mutating func insertEntry(
         _ memberText: String,
+        key: String,
         in stringsObjectRange: Range<String.Index>,
         members: [JSONMember]
     ) throws {
-        insertMember(memberText, in: stringsObjectRange, members: members)
+        insertMemberRespectingOrder(memberText, key: key, in: stringsObjectRange, members: members)
+    }
+
+    private mutating func insertMemberRespectingOrder(
+        _ memberText: String,
+        key: String,
+        in objectRange: Range<String.Index>,
+        members: [JSONMember]
+    ) {
+        if Self.isSorted(members) {
+            insertMemberOrdered(memberText, key: key, in: objectRange, members: members)
+        } else {
+            insertMember(memberText, in: objectRange, members: members)
+        }
     }
 
     private mutating func insertMember(
@@ -253,9 +425,94 @@ struct XCStringsCatalogFileEditor {
             return
         }
 
+        let openContentStart = text.index(after: objectRange.lowerBound)
         let closeBrace = text.index(before: objectRange.upperBound)
         let closingIndentation = indentation(before: closeBrace)
-        text.insert(contentsOf: "\n\(memberText)\n\(closingIndentation)", at: closeBrace)
+        text.replaceSubrange(openContentStart..<closeBrace, with: "\n\(memberText)\n\(closingIndentation)")
+    }
+
+    private mutating func insertMemberOrdered(
+        _ memberText: String,
+        key: String,
+        in objectRange: Range<String.Index>,
+        members: [JSONMember]
+    ) {
+        guard !members.isEmpty else {
+            insertMember(memberText, in: objectRange, members: members)
+            return
+        }
+
+        if let insertionIndex = members.firstIndex(where: { Self.isKeyOrdered(key, before: $0.key) }) {
+            if insertionIndex == 0 {
+                text.insert(contentsOf: "\n\(memberText),", at: text.index(after: objectRange.lowerBound))
+            } else if let previousCommaEnd = members[insertionIndex - 1].trailingCommaEnd {
+                text.insert(contentsOf: "\n\(memberText),", at: previousCommaEnd)
+            } else {
+                text.insert(contentsOf: ",\n\(memberText)", at: members[insertionIndex - 1].valueRange.upperBound)
+            }
+            return
+        }
+
+        insertMember(memberText, in: objectRange, members: members)
+    }
+
+    static func isKeyOrdered(_ lhs: String, before rhs: String) -> Bool {
+        lhs.compare(rhs, options: .literal) == .orderedAscending
+    }
+
+    private static func isSorted(_ members: [JSONMember]) -> Bool {
+        guard members.count > 1 else {
+            return true
+        }
+
+        for index in 1..<members.count {
+            if isKeyOrdered(members[index].key, before: members[index - 1].key) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private mutating func removeMembers(
+        at removedIndices: Set<Int>,
+        in objectRange: Range<String.Index>,
+        members: [JSONMember]
+    ) {
+        guard !removedIndices.isEmpty else {
+            return
+        }
+
+        let keptIndices = members.indices.filter { !removedIndices.contains($0) }
+        guard let lastKeptIndex = keptIndices.last else {
+            let openContentStart = text.index(after: objectRange.lowerBound)
+            let closeBrace = text.index(before: objectRange.upperBound)
+            let closingIndentation = indentation(before: closeBrace)
+            text.replaceSubrange(openContentStart..<closeBrace, with: "\n\(closingIndentation)")
+            return
+        }
+
+        var ranges: [Range<String.Index>] = []
+
+        for index in removedIndices where index < lastKeptIndex {
+            let member = members[index]
+            if let trailingCommaEnd = member.trailingCommaEnd {
+                ranges.append(member.leadingStart..<trailingCommaEnd)
+            } else {
+                ranges.append(member.leadingStart..<member.valueRange.upperBound)
+            }
+        }
+
+        if lastKeptIndex < members.count - 1,
+           let lastKeptCommaEnd = members[lastKeptIndex].trailingCommaEnd,
+           let lastMember = members.last {
+            let commaStart = text.index(before: lastKeptCommaEnd)
+            ranges.append(commaStart..<lastMember.valueRange.upperBound)
+        }
+
+        for range in ranges.sorted(by: { $0.lowerBound > $1.lowerBound }) {
+            text.removeSubrange(range)
+        }
     }
 
     private func stringsObjectRange() throws -> Range<String.Index> {
@@ -389,23 +646,6 @@ struct XCStringsCatalogFileEditor {
 
     private func validate() throws {
         _ = try JSONDecoder().decode(XCStringsCatalog.self, from: data())
-    }
-
-    private func deletionRange(
-        for member: JSONMember,
-        at index: Int,
-        in members: [JSONMember]
-    ) -> Range<String.Index> {
-        if let trailingCommaEnd = member.trailingCommaEnd {
-            return member.leadingStart..<trailingCommaEnd
-        }
-
-        if index > 0, let previousCommaEnd = members[index - 1].trailingCommaEnd {
-            let commaStart = text.index(before: previousCommaEnd)
-            return commaStart..<member.valueRange.upperBound
-        }
-
-        return member.leadingStart..<member.valueRange.upperBound
     }
 }
 

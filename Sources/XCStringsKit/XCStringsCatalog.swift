@@ -112,6 +112,25 @@ public struct XCStringEntry: Equatable, Sendable {
 
         return true
     }
+
+    public var generatesSymbol: Bool {
+        if case .bool(false) = extras["generatesSymbol"] {
+            return false
+        }
+
+        return true
+    }
+
+    public func isPromotableToManual(includeStale: Bool = false) -> Bool {
+        switch extractionState {
+        case nil, "automatic", "extracted_with_value", "migrated":
+            return true
+        case "stale":
+            return includeStale
+        default:
+            return false
+        }
+    }
 }
 
 extension XCStringEntry: Codable {
@@ -377,11 +396,19 @@ public extension XCStringsCatalog {
     }
 
     func matchesExtractionState(for key: String, extractionState: String?) -> Bool {
-        guard let extractionState else {
+        guard let extractionState, extractionState != "all" else {
             return true
         }
 
-        return strings[key]?.extractionState == extractionState
+        guard let entry = strings[key] else {
+            return false
+        }
+
+        if extractionState == "automatic" {
+            return entry.extractionState == nil || entry.extractionState == "automatic"
+        }
+
+        return entry.extractionState == extractionState
     }
 }
 
