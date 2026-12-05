@@ -352,6 +352,13 @@ struct XCStringsCatalogFileEditor {
         let stringsObjectRange = try stringsObjectRange()
         let members = try objectMembers(in: stringsObjectRange)
 
+        var seenKeys = Set<String>()
+        for member in members {
+            if !seenKeys.insert(member.key).inserted {
+                throw XCStringsCatalogFileEditError.invalidJSON("duplicate string key '\(member.key)'")
+            }
+        }
+
         if Self.isSorted(members) {
             return SortEntriesResult(
                 wasAlreadySorted: true,
@@ -360,15 +367,23 @@ struct XCStringsCatalogFileEditor {
             )
         }
 
-        let sortedMembers = members.sorted { Self.isKeyOrdered($0.key, before: $1.key) }
-        let originalIndices = Dictionary(uniqueKeysWithValues: members.enumerated().map { ($0.element.key, $0.offset) })
-        let movedKeys = sortedMembers.enumerated().compactMap { newIndex, member -> String? in
-            originalIndices[member.key] == newIndex ? nil : member.key
+        let indexedMembers = members.enumerated().map { (offset: $0.offset, member: $0.element) }
+        let sortedMembers = indexedMembers.sorted {
+            if Self.isKeyOrdered($0.member.key, before: $1.member.key) {
+                return true
+            }
+            if Self.isKeyOrdered($1.member.key, before: $0.member.key) {
+                return false
+            }
+            return $0.offset < $1.offset
+        }
+        let movedKeys = sortedMembers.enumerated().compactMap { newIndex, item -> String? in
+            item.offset == newIndex ? nil : item.member.key
         }.sorted()
 
         let indent = memberIndentation(in: stringsObjectRange, members: members)
-        let rebuiltMembers = sortedMembers.map { member -> String in
-            let rawMember = text[member.keyRange.lowerBound..<member.valueRange.upperBound]
+        let rebuiltMembers = sortedMembers.map { item -> String in
+            let rawMember = text[item.member.keyRange.lowerBound..<item.member.valueRange.upperBound]
             return "\(indent)\(rawMember)"
         }.joined(separator: ",\n")
 
@@ -541,7 +556,7 @@ struct XCStringsCatalogFileEditor {
 
         let memberIndentation = existingMemberIndentation() ?? "    "
         let valueText = indentMultilineValue(rawValueText, continuationIndentation: memberIndentation)
-        let keyText = String(data: try JSONEncoder().encode(key), encoding: .utf8) ?? "\"\(key)\""
+        let keyText = jsonString(key)
         return ("\(memberIndentation)\(keyText) : \(valueText)", valueText)
     }
 
@@ -635,7 +650,9 @@ struct XCStringsCatalogFileEditor {
     }
 
     private func jsonString(_ value: String) -> String {
-        guard let data = try? JSONEncoder().encode(value),
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(value),
               let text = String(data: data, encoding: .utf8)
         else {
             return "\"\(value)\""
@@ -821,7 +838,7 @@ private extension XCStringsCatalogFileEditor {
         var lineStart = index
         while lineStart > text.startIndex {
             let previous = text.index(before: lineStart)
-            if text[previous] == "\n" || text[previous] == "\r" {
+            if text[previous].isNewline {
                 break
             }
             lineStart = previous

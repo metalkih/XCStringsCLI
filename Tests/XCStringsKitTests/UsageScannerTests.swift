@@ -291,4 +291,181 @@ final class UsageScannerTests: XCTestCase {
             resolvedPaths([sourceFile.path])
         )
     }
+
+    func testPredictedSymbolPreservesLiteralPercentTextAndStripsIntegerSpecifiers() {
+        XCTAssertEqual(CatalogUsageScanner.predictedSymbol(for: "Save 50% off"), "save50Off")
+        XCTAssertEqual(CatalogUsageScanner.predictedSymbol(for: "Battery % left"), "batteryLeft")
+        XCTAssertEqual(CatalogUsageScanner.predictedSymbol(for: "Charge 80% complete"), "charge80Complete")
+        XCTAssertEqual(CatalogUsageScanner.predictedSymbol(for: "%i items"), "items")
+        XCTAssertEqual(CatalogUsageScanner.predictedSymbol(for: "%lli items"), "items")
+    }
+
+    func testParseGeneratedSymbolsSupportsRawStringsTripleQuotesGenericsAndCRLFComments() throws {
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let sourceRoot = tempDirectory.appendingPathComponent("Repo", isDirectory: true)
+        let buildRoot = tempDirectory.appendingPathComponent("DerivedData", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: buildRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        let sourceFile = sourceRoot.appendingPathComponent("Demo.swift")
+        try """
+        struct Demo {
+            let a = String(localized: .rawQuoted)
+            let b = String(localized: .genericCount(3))
+            let c = String(localized: .multilineKey)
+        }
+        """.write(to: sourceFile, atomically: true, encoding: .utf8)
+
+        let generatedLines = [
+            "// Header comment with CRLF",
+            "nonisolated extension LocalizedStringResource {",
+            "    // Commented out: static var fakeSymbol: LocalizedStringResource { LocalizedStringResource(\"FAKE_KEY\") }",
+            "    static var rawQuoted: LocalizedStringResource {",
+            "        LocalizedStringResource(#\"Say \"Hi\"\"#, table: \"Localizable\", bundle: resourceBundleDescription)",
+            "    }",
+            "    static func genericCount<T>(_ arg1: T) -> LocalizedStringResource where T: CustomStringConvertible {",
+            "        LocalizedStringResource(\"GENERIC_COUNT\", defaultValue: \"\"\"",
+            "            \\(arg1)",
+            "            \"\"\", table: \"Localizable\", bundle: resourceBundleDescription)",
+            "    }",
+            "    static var multilineKey: LocalizedStringResource {",
+            "        LocalizedStringResource(\"\"\"",
+            "            Line 1",
+            "            Line 2",
+            "            \"\"\", table: \"Localizable\", bundle: resourceBundleDescription)",
+            "    }",
+            "}"
+        ].joined(separator: "\r\n")
+
+        let generatedFile = buildRoot.appendingPathComponent("GeneratedStringSymbols_Localizable.swift")
+        try generatedLines.write(to: generatedFile, atomically: true, encoding: .utf8)
+
+        let scanner = CatalogUsageScanner(
+            sourceRoot: sourceRoot,
+            buildRoot: buildRoot,
+            tableName: "Localizable"
+        )
+
+        let fakeReport = scanner.report(for: "FAKE_KEY")
+        XCTAssertTrue(fakeReport.generatedSymbolDefinitions.isEmpty)
+
+        let rawReport = scanner.report(for: "Say \"Hi\"")
+        XCTAssertEqual(rawReport.symbol, "rawQuoted")
+        XCTAssertEqual(rawReport.symbolKind, .property)
+        XCTAssertFalse(rawReport.isUnusedCandidate)
+
+        let genericReport = scanner.report(for: "GENERIC_COUNT")
+        XCTAssertEqual(genericReport.symbol, "genericCount")
+        XCTAssertEqual(genericReport.symbolKind, .function)
+        XCTAssertFalse(genericReport.isUnusedCandidate)
+
+        let multilineReport = scanner.report(for: "Line 1\nLine 2")
+        XCTAssertEqual(multilineReport.symbol, "multilineKey")
+        XCTAssertEqual(multilineReport.symbolKind, .property)
+        XCTAssertFalse(multilineReport.isUnusedCandidate)
+    }
+
+    func testParseGeneratedSymbolsHandlesWhereBodylessProtocolArrowGenericsBodyCommentsAndMultilineEscapes() throws {
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let sourceRoot = tempDirectory.appendingPathComponent("Repo", isDirectory: true)
+        let buildRoot = tempDirectory.appendingPathComponent("DerivedData", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: sourceRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: buildRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDirectory) }
+
+        let sourceFile = sourceRoot.appendingPathComponent("Consumer.swift")
+        try """
+        struct Consumer {
+            let a = String(localized: .realSymbol)
+            let b = String(localized: .arrowGeneric(formatter))
+            let c = String(localized: .welcome)
+            let d = String(localized: .escapedIndent)
+            let e = String(localized: .lineContinuation)
+            let f = String(localized: .overIndentedBlankLine)
+        }
+        """.write(to: sourceFile, atomically: true, encoding: .utf8)
+
+        let generatedFile = buildRoot.appendingPathComponent("GeneratedStringSymbols_Localizable.swift")
+        try #"""
+        protocol LocalizableSymbols {
+            static func bodyless<T>(_ x: T) -> LocalizedStringResource where T: CustomStringConvertible
+        }
+
+        extension LocalizedStringResource {
+            static var realSymbol: LocalizedStringResource {
+                LocalizedStringResource("REAL_KEY", table: "Localizable")
+            }
+
+            static func arrowGeneric<T: Formatter<() -> String>>(_ arg1: T) -> LocalizedStringResource {
+                LocalizedStringResource("ARROW_GENERIC", defaultValue: "\(arg1)", table: "Localizable")
+            }
+
+            static var welcome: LocalizedStringResource {
+                // Formerly LocalizedStringResource("OLD_KEY")
+                let _ = makeLocalizedStringResource("HELPER_KEY")
+                return LocalizedStringResource("NEW_KEY", table: "Localizable")
+            }
+
+            static var escapedIndent: LocalizedStringResource {
+                LocalizedStringResource("""
+                    Line 1\n    Indented
+                    """, table: "Localizable")
+            }
+
+            static var lineContinuation: LocalizedStringResource {
+                LocalizedStringResource("""
+                    Hello \
+                    World
+                    """, table: "Localizable")
+            }
+
+            static var overIndentedBlankLine: LocalizedStringResource {
+                LocalizedStringResource("""
+                    Line 1
+                      
+                    Line 2
+                    """, table: "Localizable")
+            }
+        }
+        """#.write(to: generatedFile, atomically: true, encoding: .utf8)
+
+        let scanner = CatalogUsageScanner(
+            sourceRoot: sourceRoot,
+            buildRoot: buildRoot,
+            tableName: "Localizable"
+        )
+
+        let realReport = scanner.report(for: "REAL_KEY")
+        XCTAssertEqual(realReport.symbol, "realSymbol")
+        XCTAssertEqual(realReport.symbolKind, .property)
+        XCTAssertFalse(realReport.isUnusedCandidate)
+
+        let arrowReport = scanner.report(for: "ARROW_GENERIC")
+        XCTAssertEqual(arrowReport.symbol, "arrowGeneric")
+        XCTAssertEqual(arrowReport.symbolKind, .function)
+        XCTAssertFalse(arrowReport.isUnusedCandidate)
+
+        let welcomeReport = scanner.report(for: "NEW_KEY")
+        XCTAssertEqual(welcomeReport.symbol, "welcome")
+        XCTAssertFalse(welcomeReport.isUnusedCandidate)
+        XCTAssertTrue(scanner.report(for: "OLD_KEY").generatedSymbolDefinitions.isEmpty)
+        XCTAssertTrue(scanner.report(for: "HELPER_KEY").generatedSymbolDefinitions.isEmpty)
+
+        let escapedIndentReport = scanner.report(for: "Line 1\n    Indented")
+        XCTAssertEqual(escapedIndentReport.symbol, "escapedIndent")
+        XCTAssertFalse(escapedIndentReport.isUnusedCandidate)
+
+        let continuationReport = scanner.report(for: "Hello World")
+        XCTAssertEqual(continuationReport.symbol, "lineContinuation")
+        XCTAssertFalse(continuationReport.isUnusedCandidate)
+
+        let overIndentedReport = scanner.report(for: "Line 1\n  \nLine 2")
+        XCTAssertEqual(overIndentedReport.symbol, "overIndentedBlankLine")
+        XCTAssertFalse(overIndentedReport.isUnusedCandidate)
+    }
 }

@@ -66,9 +66,7 @@ swift run xcstrings get --help
 주의:
 
 - `set`, `add`, `rename`, `delete`, `delete-stale`, `delete-unused`, `promote-manual`은 전체 파일을 재정렬하지 않고 대상 entry만 in-place로 갱신한다. 기존 키들이 이미 정렬되어 있는 경우 `add`/`set`(새 키 생성)/`rename`은 Xcode와 동일한 리터럴 알파벳 위치에 삽입한다.
-- 독립 프로젝트로 사용할 때는 `--file /absolute/path/to/Localizable.xcstrings` 전달을 권장한다.
-- `--file` 없이 실행하면 현재 작업 디렉터리 기준으로 일부 일반적인 위치를 자동 탐색한다.
-- 자동 탐색이 실패하면 `--file /abs/path/to/Localizable.xcstrings`를 넘기면 된다.
+- `--file /absolute/path/to/Localizable.xcstrings` 인자는 필수다.
 - 출력 형식:
   - `llm-text` 기본값. 안정적인 field name과 next step 힌트를 포함
   - `json` 기계 처리용

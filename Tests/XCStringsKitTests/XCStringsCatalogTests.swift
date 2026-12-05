@@ -1675,6 +1675,278 @@ final class XCStringsCatalogTests: XCTestCase {
         XCTAssertTrue(sortHelp.contains("--dry-run"))
     }
 
+    func testCLIDeleteUnusedRejectsNonexistentSourceRootOrBuildRoot() throws {
+        let catalogText = """
+        {
+          "sourceLanguage" : "en",
+          "strings" : {
+            "KEEP_ME" : {
+              "extractionState" : "manual",
+              "localizations" : {
+                "en" : {
+                  "stringUnit" : {
+                    "state" : "translated",
+                    "value" : "Keep"
+                  }
+                }
+              }
+            }
+          },
+          "version" : "1.0"
+        }
+        """
+
+        try withTemporaryWorkspace(
+            catalog: catalogText,
+            sourceFiles: [:],
+            generatedFiles: [:]
+        ) { catalogURL, sourceRoot, _ in
+            let missingSource = sourceRoot.appendingPathComponent("does-not-exist").path
+            let missingBuild = sourceRoot.appendingPathComponent("missing-derived-data").path
+
+            XCTAssertThrowsError(
+                try XCStringsCLI(outputHandler: { _ in }).run(arguments: [
+                    "--file", catalogURL.path,
+                    "delete-unused",
+                    "--source-root", missingSource
+                ])
+            )
+            XCTAssertEqual(try String(contentsOf: catalogURL, encoding: .utf8), catalogText)
+
+            XCTAssertThrowsError(
+                try XCStringsCLI(outputHandler: { _ in }).run(arguments: [
+                    "--file", catalogURL.path,
+                    "delete-unused",
+                    "--source-root", sourceRoot.path,
+                    "--build-root", missingBuild
+                ])
+            )
+            XCTAssertEqual(try String(contentsOf: catalogURL, encoding: .utf8), catalogText)
+
+            XCTAssertThrowsError(
+                try XCStringsCLI(outputHandler: { _ in }).run(arguments: [
+                    "--file", catalogURL.path,
+                    "unused",
+                    "--source-root", missingSource
+                ])
+            )
+        }
+    }
+
+    func testCLISortRejectsDuplicateKeysWithoutCrashing() throws {
+        try withTemporaryCatalog(
+            """
+            {
+              "sourceLanguage" : "en",
+              "strings" : {
+                "Z" : {},
+                "A" : {},
+                "Z" : {}
+              },
+              "version" : "1.0"
+            }
+            """
+        ) { catalogURL in
+            XCTAssertThrowsError(
+                try XCStringsCLI(outputHandler: { _ in }).run(arguments: [
+                    "--file", catalogURL.path,
+                    "sort",
+                    "--dry-run"
+                ])
+            )
+        }
+    }
+
+    func testCLIEditorDoesNotEscapeSlashesAndPreservesCRLFIndentation() throws {
+        let crlfCatalog = [
+            "{",
+            "  \"sourceLanguage\" : \"en\",",
+            "  \"strings\" : {",
+            "    \"Z_Last\" : {",
+            "      \"localizations\" : {",
+            "        \"en\" : {",
+            "          \"stringUnit\" : {",
+            "            \"state\" : \"translated\",",
+            "            \"value\" : \"Last\"",
+            "          }",
+            "        }",
+            "      }",
+            "    }",
+            "  },",
+            "  \"version\" : \"1.0\"",
+            "}"
+        ].joined(separator: "\r\n")
+
+        try withTemporaryCatalog(crlfCatalog) { catalogURL in
+            let cli = XCStringsCLI(outputHandler: { _ in })
+            try cli.run(arguments: [
+                "--file", catalogURL.path,
+                "add",
+                "Speed_km/h",
+                "--translation", "en=km/h"
+            ])
+            try cli.run(arguments: [
+                "--file", catalogURL.path,
+                "set",
+                "API/URL",
+                "en",
+                "https://example.com/a/b"
+            ])
+            try cli.run(arguments: [
+                "--file", catalogURL.path,
+                "promote-manual",
+                "Z_Last"
+            ])
+
+            let updated = try String(contentsOf: catalogURL, encoding: .utf8)
+            XCTAssertFalse(updated.contains("\\/"))
+            XCTAssertTrue(updated.contains("    \"Speed_km/h\" : {"))
+            XCTAssertTrue(updated.contains("    \"API/URL\" : {"))
+            XCTAssertTrue(updated.contains("      \"extractionState\" : \"manual\""))
+        }
+    }
+
+    func testCLINextStepsPreserveFileAndScopeFlags() throws {
+        try withTemporaryWorkspace(
+            catalog: """
+            {
+              "sourceLanguage" : "en",
+              "strings" : {
+                "Foo_Unused" : {
+                  "extractionState" : "manual",
+                  "localizations" : {
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "Unused"
+                      }
+                    }
+                  }
+                }
+              },
+              "version" : "1.0"
+            }
+            """,
+            sourceFiles: [:],
+            generatedFiles: [:]
+        ) { catalogURL, sourceRoot, buildRoot in
+            let deleteDryRun = try runCLIJSON([
+                "--file", catalogURL.path,
+                "--format", "json",
+                "delete-unused",
+                "--prefix", "Foo_",
+                "--source-root", sourceRoot.path,
+                "--build-root", buildRoot.path,
+                "--dry-run"
+            ])
+            let deleteSteps = try XCTUnwrap(deleteDryRun["next_steps"] as? [String])
+            let firstDeleteStep = try XCTUnwrap(deleteSteps.first)
+            XCTAssertTrue(firstDeleteStep.contains("--file "))
+            XCTAssertTrue(firstDeleteStep.contains("--prefix Foo_"))
+            XCTAssertTrue(firstDeleteStep.contains("--source-root "))
+            XCTAssertTrue(firstDeleteStep.contains("--build-root "))
+
+            let unusedPayload = try runCLIJSON([
+                "--file", catalogURL.path,
+                "--format", "json",
+                "unused",
+                "--prefix", "Foo_",
+                "--extraction-state", "manual",
+                "--source-root", sourceRoot.path,
+                "--build-root", buildRoot.path
+            ])
+            let unusedSteps = try XCTUnwrap(unusedPayload["next_steps"] as? [String])
+            XCTAssertTrue(unusedSteps.allSatisfy { $0.contains("--file ") && $0.contains("--source-root ") && $0.contains("--build-root ") })
+        }
+    }
+
+    func testCLIArgumentParsingHandlesDoubleDashHelpAndOptionValues() throws {
+        try withTemporaryCatalog(
+            """
+            {
+              "sourceLanguage" : "en",
+              "strings" : {
+                "--prefix-key" : {
+                  "localizations" : {
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "Initial"
+                      }
+                    }
+                  }
+                },
+                "help_key" : {
+                  "localizations" : {
+                    "en" : {
+                      "stringUnit" : {
+                        "state" : "translated",
+                        "value" : "Help"
+                      }
+                    }
+                  }
+                }
+              },
+              "version" : "1.0"
+            }
+            """
+        ) { catalogURL in
+            try XCStringsCLI(outputHandler: { _ in }).run(arguments: [
+                "--file", catalogURL.path,
+                "set",
+                "help_key",
+                "en",
+                "--",
+                "--help"
+            ])
+            let reloaded = try XCStringsCatalog.load(from: catalogURL)
+            XCTAssertEqual(try reloaded.value(for: "help_key", locale: "en"), "--help")
+
+            let prefixHelpPayload = try runCLIJSON([
+                "--file", catalogURL.path,
+                "--format", "json",
+                "--prefix", "help",
+                "list"
+            ])
+            XCTAssertEqual(prefixHelpPayload["command"] as? String, "list")
+            XCTAssertEqual(prefixHelpPayload["count"] as? Int, 1)
+
+            let dashPrefixPayload = try runCLIJSON([
+                "--file", catalogURL.path,
+                "--format", "json",
+                "list",
+                "--prefix", "--"
+            ])
+            XCTAssertEqual(dashPrefixPayload["command"] as? String, "list")
+            XCTAssertEqual(dashPrefixPayload["count"] as? Int, 1)
+
+            var shortHelp = ""
+            try XCStringsCLI(outputHandler: { shortHelp += $0 }).run(arguments: [
+                "--format", "plain",
+                "-h",
+                "promote-manual"
+            ])
+            XCTAssertTrue(shortHelp.contains("Command: promote-manual"))
+
+            var optionBeforeHelp = ""
+            try XCStringsCLI(outputHandler: { optionBeforeHelp += $0 }).run(arguments: [
+                "--format", "plain",
+                "--source-root", "/tmp",
+                "unused",
+                "--help"
+            ])
+            XCTAssertTrue(optionBeforeHelp.contains("Command: unused"))
+
+            XCTAssertThrowsError(
+                try XCStringsCLI(outputHandler: { _ in }).run(arguments: [
+                    "--file", catalogURL.path,
+                    "locales",
+                    "--bogus-flag"
+                ])
+            )
+        }
+    }
+
     private func runCLIJSON(_ arguments: [String]) throws -> [String: Any] {
         var output = ""
         let cli = XCStringsCLI(outputHandler: { output += $0 })

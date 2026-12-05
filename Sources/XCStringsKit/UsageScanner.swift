@@ -48,7 +48,7 @@ struct CatalogUsageScanner {
     }
 
     private static let formatSpecifierRegex = try! NSRegularExpression(
-        pattern: #"%(?:[0-9]+\$)?[-+#0 ]*(?:\*|[0-9]+)?(?:\.(?:\*|[0-9]+))?(?:hh|h|ll|l|q|L|z|t|j)?[@dDuUxXoOfeEgGcCsSpPaAF%]"#
+        pattern: #"%(?:[0-9]+\$)?[-+#0]*(?:\*|[0-9]+)?(?:\.(?:\*|[0-9]+))?(?:hh|h|ll|l|q|L|z|t|j)?[@dDiIuUxXoOfeEgGcCsSpPaAF%]"#
     )
 
     private static let declarationHeaderRegex = try! NSRegularExpression(
@@ -267,6 +267,7 @@ struct CatalogUsageScanner {
 
     private static func parseGeneratedSymbols(from file: SourceFile) -> [GeneratedSymbolDefinition] {
         let contents = file.contents
+        let ignoredRanges = commentAndStringRanges(in: contents)
         let fullRange = NSRange(contents.startIndex..<contents.endIndex, in: contents)
         let matches = declarationHeaderRegex.matches(in: contents, options: [], range: fullRange)
         var definitions: [GeneratedSymbolDefinition] = []
@@ -276,6 +277,10 @@ struct CatalogUsageScanner {
                   let kind = GeneratedSymbolKind(rawValue: String(contents[kindRange])),
                   let matchRange = Range(match.range, in: contents)
             else {
+                continue
+            }
+
+            if isIndex(matchRange.lowerBound, inside: ignoredRanges) {
                 continue
             }
 
@@ -297,6 +302,12 @@ struct CatalogUsageScanner {
                 }
                 cursor = skipWhitespaceAndComments(in: contents, from: contents.index(after: cursor))
             case .function:
+                if cursor < contents.endIndex, contents[cursor] == "<" {
+                    guard let afterGenerics = matchBalancedDelimiter(in: contents, from: cursor, open: "<", close: ">") else {
+                        continue
+                    }
+                    cursor = skipWhitespaceAndComments(in: contents, from: afterGenerics)
+                }
                 guard cursor < contents.endIndex, contents[cursor] == "(" else {
                     continue
                 }
@@ -319,6 +330,13 @@ struct CatalogUsageScanner {
             cursor = contents.index(cursor, offsetBy: "LocalizedStringResource".count)
             cursor = skipWhitespaceAndComments(in: contents, from: cursor)
 
+            if kind == .function, contents[cursor...].hasPrefix("where") {
+                let afterWhere = contents.index(cursor, offsetBy: "where".count)
+                if afterWhere < contents.endIndex, !contents[afterWhere].isLetter, !contents[afterWhere].isNumber, contents[afterWhere] != "_" {
+                    cursor = skipToOpeningBrace(in: contents, from: afterWhere)
+                }
+            }
+
             guard cursor < contents.endIndex, contents[cursor] == "{" else {
                 continue
             }
@@ -327,7 +345,7 @@ struct CatalogUsageScanner {
             }
 
             let body = contents[cursor..<bodyEnd]
-            if let key = extractLocalizedStringResourceKey(from: body) {
+            if let key = extractLocalizedStringResourceKey(from: body, ignoring: ignoredRanges) {
                 definitions.append(
                     GeneratedSymbolDefinition(
                         key: key,
@@ -342,10 +360,26 @@ struct CatalogUsageScanner {
         return definitions
     }
 
-    private static func extractLocalizedStringResourceKey(from body: Substring) -> String? {
+    private static func extractLocalizedStringResourceKey(
+        from body: Substring,
+        ignoring ignoredRanges: [Range<String.Index>]
+    ) -> String? {
         var searchStart = body.startIndex
 
         while let callRange = body.range(of: "LocalizedStringResource(", range: searchStart..<body.endIndex) {
+            if isIndex(callRange.lowerBound, inside: ignoredRanges) {
+                searchStart = callRange.upperBound
+                continue
+            }
+
+            if callRange.lowerBound > body.startIndex {
+                let previous = body[body.index(before: callRange.lowerBound)]
+                if previous.isLetter || previous.isNumber || previous == "_" {
+                    searchStart = callRange.upperBound
+                    continue
+                }
+            }
+
             var cursor = skipWhitespaceAndComments(in: body, from: callRange.upperBound)
 
             for label in ["stringLiteral", "key"] {
@@ -361,7 +395,8 @@ struct CatalogUsageScanner {
                 }
             }
 
-            if cursor < body.endIndex, body[cursor] == "\"",
+            if cursor < body.endIndex,
+               (body[cursor] == "\"" || body[cursor] == "#"),
                let parsed = parseSwiftStringLiteral(in: body, from: cursor) {
                 return parsed.value
             }
@@ -376,77 +411,276 @@ struct CatalogUsageScanner {
         in text: S,
         from start: S.Index
     ) -> (value: String, end: S.Index)? {
-        guard start < text.endIndex, text[start] == "\"" else {
+        guard let opening = parseStringLiteralOpening(in: text, from: start) else {
+            return nil
+        }
+
+        var cursor = opening.contentStart
+
+        if opening.isMultiline {
+            while cursor < text.endIndex, text[cursor] == " " || text[cursor] == "\t" {
+                cursor = text.index(after: cursor)
+            }
+            guard cursor < text.endIndex, text[cursor].isNewline else {
+                return nil
+            }
+            let rawContentStart = text.index(after: cursor)
+            cursor = rawContentStart
+
+            while cursor < text.endIndex {
+                if let closingEnd = matchStringLiteralClosing(
+                    in: text,
+                    from: cursor,
+                    isMultiline: true,
+                    hashCount: opening.hashCount
+                ) {
+                    let rawSlice = String(text[rawContentStart..<cursor])
+                    let stripped = stripMultilineStringIndentation(rawSlice)
+                    let unescaped = unescapeSwiftString(stripped, hashCount: opening.hashCount, isMultiline: true)
+                    return (unescaped, closingEnd)
+                }
+
+                if text[cursor] == "\\",
+                   let afterEscape = skipEscapeSequence(in: text, from: cursor, hashCount: opening.hashCount) {
+                    cursor = afterEscape
+                    continue
+                }
+
+                cursor = text.index(after: cursor)
+            }
+
             return nil
         }
 
         var result = ""
-        var cursor = text.index(after: start)
-
         while cursor < text.endIndex {
-            let char = text[cursor]
-            if char == "\"" {
-                return (result, text.index(after: cursor))
+            if let closingEnd = matchStringLiteralClosing(
+                in: text,
+                from: cursor,
+                isMultiline: false,
+                hashCount: opening.hashCount
+            ) {
+                return (result, closingEnd)
             }
 
-            if char == "\\" {
-                let next = text.index(after: cursor)
-                guard next < text.endIndex else {
-                    return nil
-                }
-
-                let escaped = text[next]
-                switch escaped {
-                case "\\":
-                    result.append("\\")
-                    cursor = text.index(after: next)
-                case "\"":
-                    result.append("\"")
-                    cursor = text.index(after: next)
-                case "'":
-                    result.append("'")
-                    cursor = text.index(after: next)
-                case "n":
-                    result.append("\n")
-                    cursor = text.index(after: next)
-                case "r":
-                    result.append("\r")
-                    cursor = text.index(after: next)
-                case "t":
-                    result.append("\t")
-                    cursor = text.index(after: next)
-                case "0":
-                    result.append("\0")
-                    cursor = text.index(after: next)
-                case "u":
-                    let braceStart = text.index(after: next)
-                    guard braceStart < text.endIndex, text[braceStart] == "{" else {
-                        return nil
-                    }
-                    let hexStart = text.index(after: braceStart)
-                    guard let braceEnd = text[hexStart...].firstIndex(of: "}") else {
-                        return nil
-                    }
-                    let hex = String(text[hexStart..<braceEnd])
-                    guard let scalarValue = UInt32(hex, radix: 16),
-                          let scalar = UnicodeScalar(scalarValue)
-                    else {
-                        return nil
-                    }
-                    result.unicodeScalars.append(scalar)
-                    cursor = text.index(after: braceEnd)
-                default:
-                    result.append(escaped)
-                    cursor = text.index(after: next)
-                }
+            if text[cursor] == "\\",
+               let afterEscape = consumeEscapeIfMatchingHashes(in: text, from: cursor, hashCount: opening.hashCount, into: &result) {
+                cursor = afterEscape
                 continue
             }
 
-            result.append(char)
+            result.append(text[cursor])
             cursor = text.index(after: cursor)
         }
 
         return nil
+    }
+
+    private static func parseStringLiteralOpening<S: StringProtocol>(
+        in text: S,
+        from start: S.Index
+    ) -> (hashCount: Int, isMultiline: Bool, contentStart: S.Index)? {
+        var cursor = start
+        var hashCount = 0
+
+        while cursor < text.endIndex, text[cursor] == "#" {
+            hashCount += 1
+            cursor = text.index(after: cursor)
+        }
+
+        guard cursor < text.endIndex, text[cursor] == "\"" else {
+            return nil
+        }
+
+        let afterFirstQuote = text.index(after: cursor)
+        if afterFirstQuote < text.endIndex, text[afterFirstQuote] == "\"" {
+            let afterSecondQuote = text.index(after: afterFirstQuote)
+            if afterSecondQuote < text.endIndex, text[afterSecondQuote] == "\"" {
+                let afterThirdQuote = text.index(after: afterSecondQuote)
+                var check = afterThirdQuote
+                while check < text.endIndex, text[check] == " " || text[check] == "\t" {
+                    check = text.index(after: check)
+                }
+                if check < text.endIndex, text[check].isNewline {
+                    return (hashCount, true, afterThirdQuote)
+                }
+            }
+        }
+
+        return (hashCount, false, afterFirstQuote)
+    }
+
+    private static func matchStringLiteralClosing<S: StringProtocol>(
+        in text: S,
+        from start: S.Index,
+        isMultiline: Bool,
+        hashCount: Int
+    ) -> S.Index? {
+        var cursor = start
+        let quoteCount = isMultiline ? 3 : 1
+
+        for _ in 0..<quoteCount {
+            guard cursor < text.endIndex, text[cursor] == "\"" else {
+                return nil
+            }
+            cursor = text.index(after: cursor)
+        }
+
+        for _ in 0..<hashCount {
+            guard cursor < text.endIndex, text[cursor] == "#" else {
+                return nil
+            }
+            cursor = text.index(after: cursor)
+        }
+
+        return cursor
+    }
+
+    private static func consumeEscapeIfMatchingHashes<S: StringProtocol>(
+        in text: S,
+        from backslashIndex: S.Index,
+        hashCount: Int,
+        into result: inout String
+    ) -> S.Index? {
+        var cursor = text.index(after: backslashIndex)
+        for _ in 0..<hashCount {
+            guard cursor < text.endIndex, text[cursor] == "#" else {
+                return nil
+            }
+            cursor = text.index(after: cursor)
+        }
+
+        guard cursor < text.endIndex else {
+            return nil
+        }
+
+        let escaped = text[cursor]
+        switch escaped {
+        case "\\":
+            result.append("\\")
+            return text.index(after: cursor)
+        case "\"":
+            result.append("\"")
+            return text.index(after: cursor)
+        case "'":
+            result.append("'")
+            return text.index(after: cursor)
+        case "n":
+            result.append("\n")
+            return text.index(after: cursor)
+        case "r":
+            result.append("\r")
+            return text.index(after: cursor)
+        case "t":
+            result.append("\t")
+            return text.index(after: cursor)
+        case "0":
+            result.append("\0")
+            return text.index(after: cursor)
+        case "u":
+            let braceStart = text.index(after: cursor)
+            guard braceStart < text.endIndex, text[braceStart] == "{" else {
+                return nil
+            }
+            let hexStart = text.index(after: braceStart)
+            guard let braceEnd = text[hexStart...].firstIndex(of: "}") else {
+                return nil
+            }
+            let hex = String(text[hexStart..<braceEnd])
+            guard let scalarValue = UInt32(hex, radix: 16),
+                  let scalar = UnicodeScalar(scalarValue)
+            else {
+                return nil
+            }
+            result.unicodeScalars.append(scalar)
+            return text.index(after: braceEnd)
+        default:
+            result.append(escaped)
+            return text.index(after: cursor)
+        }
+    }
+
+    private static func skipEscapeSequence<S: StringProtocol>(
+        in text: S,
+        from backslashIndex: S.Index,
+        hashCount: Int
+    ) -> S.Index? {
+        var cursor = text.index(after: backslashIndex)
+        for _ in 0..<hashCount {
+            guard cursor < text.endIndex, text[cursor] == "#" else {
+                return nil
+            }
+            cursor = text.index(after: cursor)
+        }
+
+        guard cursor < text.endIndex else {
+            return nil
+        }
+        return text.index(after: cursor)
+    }
+
+    private static func stripMultilineStringIndentation(_ raw: String) -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let closingLineIndent = lines.popLast() ?? ""
+        let strippedLines = lines.map { line -> String in
+            if line.hasPrefix(closingLineIndent) {
+                return String(line.dropFirst(closingLineIndent.count))
+            }
+            if line.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                return ""
+            }
+            return line
+        }
+        return strippedLines.joined(separator: "\n")
+    }
+
+    private static func unescapeSwiftString(_ text: String, hashCount: Int, isMultiline: Bool) -> String {
+        var result = ""
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            if text[cursor] == "\\" {
+                if isMultiline, let afterContinuation = matchLineContinuation(in: text, from: cursor, hashCount: hashCount) {
+                    cursor = afterContinuation
+                    continue
+                }
+                if let afterEscape = consumeEscapeIfMatchingHashes(in: text, from: cursor, hashCount: hashCount, into: &result) {
+                    cursor = afterEscape
+                    continue
+                }
+            }
+
+            result.append(text[cursor])
+            cursor = text.index(after: cursor)
+        }
+
+        return result
+    }
+
+    private static func matchLineContinuation(
+        in text: String,
+        from backslashIndex: String.Index,
+        hashCount: Int
+    ) -> String.Index? {
+        var cursor = text.index(after: backslashIndex)
+        for _ in 0..<hashCount {
+            guard cursor < text.endIndex, text[cursor] == "#" else {
+                return nil
+            }
+            cursor = text.index(after: cursor)
+        }
+
+        while cursor < text.endIndex, text[cursor] == " " || text[cursor] == "\t" {
+            cursor = text.index(after: cursor)
+        }
+
+        guard cursor < text.endIndex, text[cursor].isNewline else {
+            return nil
+        }
+        return text.index(after: cursor)
     }
 
     private static func matchBalancedDelimiter<S: StringProtocol>(
@@ -465,18 +699,17 @@ struct CatalogUsageScanner {
         while cursor < text.endIndex {
             let char = text[cursor]
 
-            if char == "\"" {
-                guard let afterString = skipSwiftStringLiteral(in: text, from: cursor) else {
-                    return nil
+            if char == "\"" || char == "#" {
+                if let afterString = skipSwiftStringLiteral(in: text, from: cursor) {
+                    cursor = afterString
+                    continue
                 }
-                cursor = afterString
-                continue
             }
 
             if char == "/" {
                 let next = text.index(after: cursor)
                 if next < text.endIndex, text[next] == "/" {
-                    cursor = text[next...].firstIndex(of: "\n") ?? text.endIndex
+                    cursor = text[next...].firstIndex(where: \.isNewline) ?? text.endIndex
                     continue
                 }
                 if next < text.endIndex, text[next] == "*" {
@@ -487,6 +720,11 @@ struct CatalogUsageScanner {
                     }
                     return nil
                 }
+            }
+
+            if open == "<", close == ">", text[cursor...].hasPrefix("->") {
+                cursor = text.index(cursor, offsetBy: 2)
+                continue
             }
 
             if char == open {
@@ -508,45 +746,131 @@ struct CatalogUsageScanner {
         in text: S,
         from start: S.Index
     ) -> S.Index? {
-        guard start < text.endIndex, text[start] == "\"" else {
+        guard let opening = parseStringLiteralOpening(in: text, from: start) else {
             return nil
         }
 
-        var cursor = text.index(after: start)
+        var cursor = opening.contentStart
 
         while cursor < text.endIndex {
-            let char = text[cursor]
-            if char == "\"" {
-                return text.index(after: cursor)
+            if let closingEnd = matchStringLiteralClosing(
+                in: text,
+                from: cursor,
+                isMultiline: opening.isMultiline,
+                hashCount: opening.hashCount
+            ) {
+                return closingEnd
             }
 
-            if char == "\\" {
-                let next = text.index(after: cursor)
-                guard next < text.endIndex else {
-                    return nil
+            if text[cursor] == "\\" {
+                var escapeCursor = text.index(after: cursor)
+                var matchedHashes = true
+                for _ in 0..<opening.hashCount {
+                    guard escapeCursor < text.endIndex, text[escapeCursor] == "#" else {
+                        matchedHashes = false
+                        break
+                    }
+                    escapeCursor = text.index(after: escapeCursor)
                 }
 
-                if text[next] == "(" {
-                    guard let afterInterpolation = matchBalancedDelimiter(
-                        in: text,
-                        from: next,
-                        open: "(",
-                        close: ")"
-                    ) else {
-                        return nil
+                if matchedHashes, escapeCursor < text.endIndex {
+                    if text[escapeCursor] == "(" {
+                        guard let afterInterpolation = matchBalancedDelimiter(
+                            in: text,
+                            from: escapeCursor,
+                            open: "(",
+                            close: ")"
+                        ) else {
+                            return nil
+                        }
+                        cursor = afterInterpolation
+                        continue
                     }
-                    cursor = afterInterpolation
+
+                    cursor = text.index(after: escapeCursor)
                     continue
                 }
-
-                cursor = text.index(after: next)
-                continue
             }
 
             cursor = text.index(after: cursor)
         }
 
         return nil
+    }
+
+    private static func skipToOpeningBrace<S: StringProtocol>(
+        in text: S,
+        from start: S.Index
+    ) -> S.Index {
+        var cursor = start
+        while cursor < text.endIndex {
+            cursor = skipWhitespaceAndComments(in: text, from: cursor)
+            guard cursor < text.endIndex else { return text.endIndex }
+            let char = text[cursor]
+            if char == "{" {
+                return cursor
+            }
+            if char == "}" || char == ";" {
+                return text.endIndex
+            }
+            if char == "\"" || char == "#" {
+                if let afterString = skipSwiftStringLiteral(in: text, from: cursor) {
+                    cursor = afterString
+                    continue
+                }
+            }
+            cursor = text.index(after: cursor)
+        }
+        return text.endIndex
+    }
+
+    private static func commentAndStringRanges(in text: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            let char = text[cursor]
+            if char == "/" {
+                let next = text.index(after: cursor)
+                if next < text.endIndex, text[next] == "/" {
+                    let end = text[next...].firstIndex(where: \.isNewline) ?? text.endIndex
+                    ranges.append(cursor..<end)
+                    cursor = end
+                    continue
+                }
+                if next < text.endIndex, text[next] == "*" {
+                    let afterOpen = text.index(after: next)
+                    let end = text.range(of: "*/", range: afterOpen..<text.endIndex)?.upperBound ?? text.endIndex
+                    ranges.append(cursor..<end)
+                    cursor = end
+                    continue
+                }
+            }
+
+            if char == "\"" || char == "#" {
+                if let end = skipSwiftStringLiteral(in: text, from: cursor) {
+                    ranges.append(cursor..<end)
+                    cursor = end
+                    continue
+                }
+            }
+
+            cursor = text.index(after: cursor)
+        }
+
+        return ranges
+    }
+
+    private static func isIndex(_ index: String.Index, inside ranges: [Range<String.Index>]) -> Bool {
+        for range in ranges {
+            if index < range.lowerBound {
+                return false
+            }
+            if range.contains(index) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func skipWhitespaceAndComments<S: StringProtocol>(
@@ -565,7 +889,7 @@ struct CatalogUsageScanner {
             if char == "/" {
                 let next = text.index(after: cursor)
                 if next < text.endIndex, text[next] == "/" {
-                    cursor = text[next...].firstIndex(of: "\n") ?? text.endIndex
+                    cursor = text[next...].firstIndex(where: \.isNewline) ?? text.endIndex
                     continue
                 }
                 if next < text.endIndex, text[next] == "*" {
@@ -643,7 +967,7 @@ struct CatalogUsageScanner {
             files.append(SourceFile(path: fileURL.path, contents: contents))
         }
 
-        return files
+        return files.sorted { $0.path < $1.path }
     }
 
     private static func matches(regex: NSRegularExpression?, in contents: String) -> Bool {

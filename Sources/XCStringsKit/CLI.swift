@@ -51,7 +51,7 @@ public struct XCStringsCLI {
         case "list":
             try runList(parser: parser, catalogURL: catalogURL, format: format)
         case "locales":
-            try runLocales(catalogURL: catalogURL, format: format)
+            try runLocales(parser: parser, catalogURL: catalogURL, format: format)
         case "get":
             try runGet(parser: parser, catalogURL: catalogURL, format: format)
         case "set":
@@ -200,7 +200,10 @@ public struct XCStringsCLI {
         )
     }
 
-    private func runLocales(catalogURL: URL, format: OutputFormat) throws {
+    private func runLocales(parser: ArgumentParser, catalogURL: URL, format: OutputFormat) throws {
+        var parser = parser
+        try parser.ensureExhausted()
+
         let catalog = try XCStringsCatalog.load(from: catalogURL)
 
         if format == .plain {
@@ -437,16 +440,17 @@ public struct XCStringsCLI {
             return
         }
 
+        let fileArg = "--file \(Self.shellQuote(catalogURL.path))"
         let nextSteps: [String]
         if dryRun {
             nextSteps = [
-                "./xcstrings rename \(Self.shellQuote(oldKey)) \(Self.shellQuote(newKey))",
-                "./xcstrings get \(Self.shellQuote(oldKey))"
+                "./xcstrings \(fileArg) rename \(Self.shellQuote(oldKey)) \(Self.shellQuote(newKey))",
+                "./xcstrings \(fileArg) get \(Self.shellQuote(oldKey))"
             ]
         } else {
             nextSteps = [
-                "./xcstrings get \(Self.shellQuote(newKey))",
-                "./xcstrings usages \(Self.shellQuote(newKey))"
+                "./xcstrings \(fileArg) get \(Self.shellQuote(newKey))",
+                "./xcstrings \(fileArg) usages \(Self.shellQuote(newKey))"
             ]
         }
 
@@ -489,16 +493,17 @@ public struct XCStringsCLI {
             return
         }
 
+        let fileArg = "--file \(Self.shellQuote(catalogURL.path))"
         let nextSteps: [String]
         if dryRun && !result.wasAlreadySorted {
             nextSteps = [
-                "./xcstrings sort",
-                "./xcstrings list"
+                "./xcstrings \(fileArg) sort",
+                "./xcstrings \(fileArg) list"
             ]
         } else {
             nextSteps = [
-                "./xcstrings list",
-                "./xcstrings unused --extraction-state manual"
+                "./xcstrings \(fileArg) list",
+                "./xcstrings \(fileArg) unused --extraction-state manual"
             ]
         }
 
@@ -611,8 +616,8 @@ public struct XCStringsCLI {
 
         let catalog = try XCStringsCatalog.load(from: catalogURL)
         let candidateKeys = catalog.sortedKeys(prefix: prefix, extractionState: extractionState)
-        let resolvedSourceRoot = Self.defaultSourceRoot(for: catalogURL, override: sourceRoot)
-        let resolvedBuildRoot = Self.optionalURL(from: buildRoot)
+        let resolvedSourceRoot = try Self.resolveSourceRoot(for: catalogURL, override: sourceRoot)
+        let resolvedBuildRoot = try Self.resolveBuildRoot(override: buildRoot)
         let scanner = CatalogUsageScanner(
             sourceRoot: resolvedSourceRoot,
             buildRoot: resolvedBuildRoot,
@@ -673,8 +678,11 @@ public struct XCStringsCLI {
                 "deleted_keys": targetKeys,
                 "items": items,
                 "next_steps": deleteUnusedNextSteps(
+                    catalogURL: catalogURL,
                     extractionState: extractionState,
                     prefix: prefix,
+                    sourceRoot: sourceRoot,
+                    buildRoot: buildRoot,
                     dryRun: dryRun,
                     deletedCount: targetKeys.count
                 )
@@ -827,6 +835,7 @@ public struct XCStringsCLI {
                 "skipped_count": skippedPayload.count,
                 "skipped": skippedPayload,
                 "next_steps": promoteManualNextSteps(
+                    catalogURL: catalogURL,
                     key: key,
                     prefix: prefix,
                     includeStale: includeStale,
@@ -902,9 +911,11 @@ public struct XCStringsCLI {
             throw XCStringsError.keyNotFound(key)
         }
 
+        let resolvedSourceRoot = try Self.resolveSourceRoot(for: catalogURL, override: sourceRoot)
+        let resolvedBuildRoot = try Self.resolveBuildRoot(override: buildRoot)
         let scanner = CatalogUsageScanner(
-            sourceRoot: Self.defaultSourceRoot(for: catalogURL, override: sourceRoot),
-            buildRoot: Self.optionalURL(from: buildRoot),
+            sourceRoot: resolvedSourceRoot,
+            buildRoot: resolvedBuildRoot,
             tableName: Self.tableName(for: catalogURL)
         )
         let report = scanner.report(for: key)
@@ -914,6 +925,15 @@ public struct XCStringsCLI {
             writeLine("symbol\t\(report.symbol)")
             writeLine("status\t\(report.isUnusedCandidate ? "unused-candidate" : "used")")
             return
+        }
+
+        let fileArg = "--file \(Self.shellQuote(catalogURL.path))"
+        var unusedHint = "./xcstrings \(fileArg) unused"
+        if let sourceRoot, !sourceRoot.isEmpty {
+            unusedHint += " --source-root \(Self.shellQuote(sourceRoot))"
+        }
+        if let buildRoot, !buildRoot.isEmpty {
+            unusedHint += " --build-root \(Self.shellQuote(buildRoot))"
         }
 
         emit(
@@ -930,8 +950,8 @@ public struct XCStringsCLI {
                 "raw_key_usages": report.rawKeyUsages,
                 "unused_candidate": report.isUnusedCandidate,
                 "next_steps": [
-                    "./xcstrings unused",
-                    "./xcstrings get \(Self.shellQuote(key))"
+                    unusedHint,
+                    "./xcstrings \(fileArg) get \(Self.shellQuote(key))"
                 ]
             ],
             format: format
@@ -948,9 +968,11 @@ public struct XCStringsCLI {
 
         let catalog = try XCStringsCatalog.load(from: catalogURL)
         let keys = catalog.sortedKeys(prefix: prefix, extractionState: extractionState)
+        let resolvedSourceRoot = try Self.resolveSourceRoot(for: catalogURL, override: sourceRoot)
+        let resolvedBuildRoot = try Self.resolveBuildRoot(override: buildRoot)
         let scanner = CatalogUsageScanner(
-            sourceRoot: Self.defaultSourceRoot(for: catalogURL, override: sourceRoot),
-            buildRoot: Self.optionalURL(from: buildRoot),
+            sourceRoot: resolvedSourceRoot,
+            buildRoot: resolvedBuildRoot,
             tableName: Self.tableName(for: catalogURL)
         )
         let unusedReports = keys
@@ -976,22 +998,36 @@ public struct XCStringsCLI {
             ]
         }
 
+        let fileArg = "--file \(Self.shellQuote(catalogURL.path))"
         let nextSteps: [String]
         if let firstUnusedKey = unusedKeys.first {
-            let deleteUnusedHint: String
-            if let extractionState {
-                deleteUnusedHint = "./xcstrings delete-unused --extraction-state \(Self.shellQuote(extractionState)) --dry-run"
-            } else {
-                deleteUnusedHint = "./xcstrings delete-unused --dry-run"
+            var usagesParts = ["./xcstrings", fileArg, "usages", Self.shellQuote(firstUnusedKey)]
+            var deleteParts = ["./xcstrings", fileArg, "delete-unused"]
+            if let prefix {
+                deleteParts.append("--prefix \(Self.shellQuote(prefix))")
             }
+            if let extractionState {
+                deleteParts.append("--extraction-state \(Self.shellQuote(extractionState))")
+            }
+            if let sourceRoot, !sourceRoot.isEmpty {
+                let flag = "--source-root \(Self.shellQuote(sourceRoot))"
+                usagesParts.append(flag)
+                deleteParts.append(flag)
+            }
+            if let buildRoot, !buildRoot.isEmpty {
+                let flag = "--build-root \(Self.shellQuote(buildRoot))"
+                usagesParts.append(flag)
+                deleteParts.append(flag)
+            }
+            deleteParts.append("--dry-run")
             nextSteps = [
-                "./xcstrings usages \(Self.shellQuote(firstUnusedKey))",
-                deleteUnusedHint
+                usagesParts.joined(separator: " "),
+                deleteParts.joined(separator: " ")
             ]
         } else {
             nextSteps = [
-                "./xcstrings list",
-                "./xcstrings missing ko"
+                "./xcstrings \(fileArg) list",
+                "./xcstrings \(fileArg) missing ko"
             ]
         }
 
@@ -1091,6 +1127,7 @@ public struct XCStringsCLI {
     }
 
     private func promoteManualNextSteps(
+        catalogURL: URL,
         key: String?,
         prefix: String?,
         includeStale: Bool,
@@ -1098,8 +1135,9 @@ public struct XCStringsCLI {
         dryRun: Bool,
         promotedCount: Int
     ) -> [String] {
+        let fileArg = "--file \(Self.shellQuote(catalogURL.path))"
         if dryRun && promotedCount > 0 {
-            var parts = ["./xcstrings promote-manual"]
+            var parts = ["./xcstrings", fileArg, "promote-manual"]
             if let key {
                 parts.append(Self.shellQuote(key))
             }
@@ -1114,39 +1152,58 @@ public struct XCStringsCLI {
             }
             return [
                 parts.joined(separator: " "),
-                "./xcstrings list --extraction-state manual"
+                "./xcstrings \(fileArg) list --extraction-state manual"
             ]
         }
 
         return [
-            "./xcstrings list --extraction-state manual",
-            "./xcstrings unused --extraction-state manual"
+            "./xcstrings \(fileArg) list --extraction-state manual",
+            "./xcstrings \(fileArg) unused --extraction-state manual"
         ]
     }
 
     private func deleteUnusedNextSteps(
+        catalogURL: URL,
         extractionState: String,
         prefix: String?,
+        sourceRoot: String?,
+        buildRoot: String?,
         dryRun: Bool,
         deletedCount: Int
     ) -> [String] {
+        let fileArg = "--file \(Self.shellQuote(catalogURL.path))"
+        var scopeFlags: [String] = []
+        if let sourceRoot, !sourceRoot.isEmpty {
+            scopeFlags.append("--source-root \(Self.shellQuote(sourceRoot))")
+        }
+        if let buildRoot, !buildRoot.isEmpty {
+            scopeFlags.append("--build-root \(Self.shellQuote(buildRoot))")
+        }
+
+        var unusedCommand = ["./xcstrings", fileArg, "unused", "--extraction-state", Self.shellQuote(extractionState)]
+        if let prefix {
+            unusedCommand.append("--prefix \(Self.shellQuote(prefix))")
+        }
+        unusedCommand.append(contentsOf: scopeFlags)
+
         if dryRun && deletedCount > 0 {
-            var parts = ["./xcstrings delete-unused"]
+            var parts = ["./xcstrings", fileArg, "delete-unused"]
             if extractionState != "manual" {
                 parts.append("--extraction-state \(Self.shellQuote(extractionState))")
             }
             if let prefix {
                 parts.append("--prefix \(Self.shellQuote(prefix))")
             }
+            parts.append(contentsOf: scopeFlags)
             return [
                 parts.joined(separator: " "),
-                "./xcstrings unused --extraction-state \(Self.shellQuote(extractionState))"
+                unusedCommand.joined(separator: " ")
             ]
         }
 
         return [
-            "./xcstrings unused --extraction-state \(Self.shellQuote(extractionState))",
-            "./xcstrings list --extraction-state manual"
+            unusedCommand.joined(separator: " "),
+            "./xcstrings \(fileArg) list --extraction-state manual"
         ]
     }
 
@@ -1203,23 +1260,42 @@ public struct XCStringsCLI {
         return format
     }
 
-    private static func optionalURL(from path: String?) -> URL? {
-        guard let path, !path.isEmpty else {
+    private static func resolveSourceRoot(for catalogURL: URL, override: String?) throws -> URL {
+        if let override, !override.isEmpty {
+            let url = URL(fileURLWithPath: override)
+            guard isExistingDirectory(url) else {
+                throw CLIError.invalidArgument("Source root directory does not exist: \(override)")
+            }
+            return url
+        }
+
+        let fallback = catalogURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        guard isExistingDirectory(fallback) else {
+            throw CLIError.invalidArgument(
+                "Default source root directory does not exist: \(fallback.path). Pass --source-root PATH explicitly."
+            )
+        }
+        return fallback
+    }
+
+    private static func resolveBuildRoot(override: String?) throws -> URL? {
+        guard let override, !override.isEmpty else {
             return nil
         }
 
-        return URL(fileURLWithPath: path)
+        let url = URL(fileURLWithPath: override)
+        guard isExistingDirectory(url) else {
+            throw CLIError.invalidArgument("Build root directory does not exist: \(override)")
+        }
+        return url
     }
 
-    private static func defaultSourceRoot(for catalogURL: URL, override: String?) -> URL {
-        if let override, !override.isEmpty {
-            return URL(fileURLWithPath: override)
-        }
-
-        return catalogURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
+    private static func isExistingDirectory(_ url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
     }
 
     private static func tableName(for catalogURL: URL) -> String? {
@@ -1228,23 +1304,27 @@ public struct XCStringsCLI {
     }
 
     private static func isHelpRequest(arguments: [String]) -> Bool {
-        if arguments.isEmpty || arguments.contains("--help") || arguments.contains("-h") {
+        if arguments.isEmpty {
             return true
         }
 
-        let positionals = positionalArguments(from: arguments)
-        return positionals.first == "help"
+        let scan = scanHelpArguments(arguments)
+        if scan.hasHelpFlag {
+            return true
+        }
+
+        return scan.positionals.first == "help"
     }
 
     private static func helpCommand(from arguments: [String]) -> String? {
-        let positionals = positionalArguments(from: arguments)
+        let scan = scanHelpArguments(arguments)
 
-        if positionals.first == "help" {
-            return positionals.dropFirst().first
+        if scan.positionals.first == "help" {
+            return scan.positionals.dropFirst().first
         }
 
-        if arguments.contains("--help") || arguments.contains("-h"),
-           let first = positionals.first,
+        if scan.hasHelpFlag,
+           let first = scan.positionals.first,
            supportedCommands.contains(first) {
             return first
         }
@@ -1252,18 +1332,32 @@ public struct XCStringsCLI {
         return nil
     }
 
-    private static func positionalArguments(from arguments: [String]) -> [String] {
+    private static func scanHelpArguments(_ arguments: [String]) -> (hasHelpFlag: Bool, positionals: [String]) {
+        var hasHelpFlag = false
         var positionals: [String] = []
         var index = 0
 
         while index < arguments.count {
             let argument = arguments[index]
-            if ["--file", "--format"].contains(argument) {
-                index += 2
+            if argument == "--" {
+                if index + 1 < arguments.count {
+                    positionals.append(contentsOf: arguments[(index + 1)...])
+                }
+                break
+            }
+
+            if argument == "--help" || argument == "-h" {
+                hasHelpFlag = true
+                index += 1
                 continue
             }
 
-            if argument.hasPrefix("--") {
+            if ArgumentParser.knownValueOptions.contains(argument) {
+                index += min(2, arguments.count - index)
+                continue
+            }
+
+            if ArgumentParser.knownFlags.contains(argument) || argument.hasPrefix("--") {
                 index += 1
                 continue
             }
@@ -1272,7 +1366,7 @@ public struct XCStringsCLI {
             index += 1
         }
 
-        return positionals
+        return (hasHelpFlag, positionals)
     }
 
     private static func prefixSuggestion(for key: String) -> String {
@@ -1636,23 +1730,39 @@ public struct XCStringsCLI {
 }
 
 private struct ArgumentParser {
-    private static let knownFlags: Set<String> = [
+    static let knownFlags: Set<String> = [
         "--no-create",
         "--include-non-translatable",
         "--include-stale",
         "--include-non-symbol",
         "--dry-run",
-        "--help"
+        "--help",
+        "-h"
+    ]
+
+    static let knownValueOptions: Set<String> = [
+        "--file",
+        "--format",
+        "--prefix",
+        "--locale",
+        "--state",
+        "--extraction-state",
+        "--comment",
+        "--translation",
+        "--source-root",
+        "--build-root"
     ]
 
     private var positionals: [String]
     private var options: [String: [String]]
     private var flags: Set<String>
+    private var missingValueOptions: [String]
 
     init(arguments: [String]) {
         var positionals: [String] = []
         var options: [String: [String]] = [:]
         var flags: Set<String> = []
+        var missingValueOptions: [String] = []
 
         var index = 0
         while index < arguments.count {
@@ -1665,11 +1775,19 @@ private struct ArgumentParser {
                 break
             }
 
-            if argument.hasPrefix("--") {
-                if Self.knownFlags.contains(argument) {
-                    flags.insert(argument)
+            if Self.knownFlags.contains(argument) {
+                flags.insert(argument)
+                index += 1
+            } else if Self.knownValueOptions.contains(argument) {
+                if index + 1 < arguments.count {
+                    options[argument, default: []].append(arguments[index + 1])
+                    index += 2
+                } else {
+                    missingValueOptions.append(argument)
                     index += 1
-                } else if index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") {
+                }
+            } else if argument.hasPrefix("--") {
+                if index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") {
                     options[argument, default: []].append(arguments[index + 1])
                     index += 2
                 } else {
@@ -1685,6 +1803,7 @@ private struct ArgumentParser {
         self.positionals = positionals
         self.options = options
         self.flags = flags
+        self.missingValueOptions = missingValueOptions
     }
 
     mutating func consumeRequiredPositional(_ name: String) throws -> String {
@@ -1702,6 +1821,11 @@ private struct ArgumentParser {
     }
 
     mutating func consumeOptionalValue(for option: String) throws -> String? {
+        if let missingIndex = missingValueOptions.firstIndex(of: option) {
+            missingValueOptions.remove(at: missingIndex)
+            throw CLIError.invalidArgument("Missing value for option '\(option)'")
+        }
+
         guard let values = options.removeValue(forKey: option) else {
             return nil
         }
@@ -1714,7 +1838,12 @@ private struct ArgumentParser {
     }
 
     mutating func consumeRepeatedValues(for option: String) throws -> [String] {
-        options.removeValue(forKey: option) ?? []
+        if let missingIndex = missingValueOptions.firstIndex(of: option) {
+            missingValueOptions.remove(at: missingIndex)
+            throw CLIError.invalidArgument("Missing value for option '\(option)'")
+        }
+
+        return options.removeValue(forKey: option) ?? []
     }
 
     mutating func consumeFlag(_ option: String) -> Bool {
@@ -1722,6 +1851,10 @@ private struct ArgumentParser {
     }
 
     mutating func ensureExhausted() throws {
+        if let missing = missingValueOptions.first {
+            throw CLIError.invalidArgument("Missing value for option '\(missing)'")
+        }
+
         if let remaining = positionals.first {
             throw CLIError.invalidArgument("Unexpected argument '\(remaining)'")
         }
